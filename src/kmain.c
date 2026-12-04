@@ -223,7 +223,7 @@ long kmain(void)
 
     vbr_base = get_vbr();
     klog_init();
-    klog("FalconOS skeleton: kernel entered, VBR=%08x", vbr_base);
+    klog("FalconOS2: kernel entered, VBR=%08x", vbr_base);
 
     cookie_find(ID('_', 'M', 'C', 'H'), &mch);
     cookie_find(ID('_', 'C', 'P', 'U'), &cpu);

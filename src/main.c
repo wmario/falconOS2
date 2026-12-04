@@ -60,7 +60,7 @@ int main(void)
 {
     long r;
 
-    Cconws("FalconOS skeleton - booting from TOS\r\n");
+    Cconws("FalconOS2 - booting from TOS\r\n");
     r = Supexec(kentry);
     print_log(klog_buffer());
     Cconws(r == 0 ? "Done. Press a key.\r\n" : "FAILED. Press a key.\r\n");

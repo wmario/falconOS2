@@ -1,8 +1,11 @@
-# FalconOS skeleton
+# FalconOS2
 
-Kernel skeleton for the Atari Falcon030 (68030 + PMMU, optional Fast RAM),
-started from TOS as a normal `.PRG`. It takes over the machine through
-`Supexec`, runs its tests, restores the TOS state and returns.
+Experimental operating system for the Atari Falcon030 (68030 + PMMU,
+DSP56001, optional Fast RAM).
+
+Current state: a kernel skeleton started from TOS as a normal `.PRG`. It takes
+over the machine through `Supexec`, runs its tests, restores the TOS state
+and returns.
 
 ## What it does
 
