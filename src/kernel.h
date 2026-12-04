@@ -118,9 +118,22 @@ struct mmu_state {
 };
 void mmu_save_state(struct mmu_state *s);
 void mmu_restore_state(const struct mmu_state *s);
-void mmu_build(uint32_t phystop, uint32_t ttram_size);
+/* A user address space. root[] is the CRP value and must stay first. */
+struct utree {
+    uint32_t  root[2];
+    uint32_t *la;
+    uint32_t *lb0;
+};
+#define MAX_UTREES  (MAX_TASKS + 2)  /* tasks + thread tree + null tree */
+#define LC_POOL     96
+extern uint32_t *mmu_cur_root;
+
+int  mmu_build(uint32_t phystop, uint32_t ttram_size);
 int  mmu_kernel_protect(uint32_t start, uint32_t end);
-int  mmu_user_map(uint32_t start, uint32_t end, int writable);
+int  mmu_user_share(uint32_t start, uint32_t end, int writable);
+int  mmu_utree_init(struct utree *t);
+int  mmu_utree_map(struct utree *t, uint32_t start, uint32_t end, int writable);
+uint32_t mmu_pool_free_bytes(void);
 void mmu_install(void);
 
 /* ---- sched.c ----------------------------------------------------------- */
@@ -134,9 +147,10 @@ struct tcb {
     uint32_t    fault_pc;   /* 20: stacked PC of the fault */
     uint32_t    fault_ssw;  /* 24: special status word */
     uint32_t    fault_fmt;  /* 28: frame format, 0 = no fault */
+    uint32_t   *root;       /* 32: user tree root (CRP), NULL = keep current */
 };
 enum { TASK_READY = 1, TASK_DEAD = 2 };
-#define MAX_TASKS 12
+#define MAX_TASKS 16
 
 extern struct tcb sched_boot;
 extern struct tcb *sched_current;
@@ -148,8 +162,10 @@ extern volatile uint32_t sched_need_resched;
 extern volatile uint32_t sched_immediate;   /* ticks that preempted user mode */
 extern volatile uint32_t sched_deferred;    /* switches done by ret_check */
 extern volatile uint32_t sched_coalesced;   /* ticks merged into a pending request */
+extern volatile uint32_t sched_crp_loads;   /* user tree switches */
 
-void task_init(struct tcb *t, int slot, void (*entry)(uint32_t), uint32_t arg);
+void task_init(struct tcb *t, int slot, void (*entry)(uint32_t), uint32_t arg,
+               struct utree *tree, uint32_t usp_top);
 void sched_setup(struct tcb *tasks, int n);
 void sched_run(void);
 struct tcb *sched_exit_pick(void);

@@ -19,22 +19,46 @@ and returns.
    - Supervisor tree (SRP): ST-RAM read/write, TOS ROM write-protected,
      `0x00Fxxxxx` cache inhibited, Fast RAM, holes invalid. One 8 KiB page is
      write-protected to test protection.
-   - User tree (CRP): only the user sections are mapped. `.text.user` is
-     read-only and `.bss.user` (user data and user stacks) is read/write.
-     Everything else is invalid.
+   - One user tree (CRP) per address space. Shared ranges are mapped in every
+     tree: `.text.user` read-only and `.bss.user` read/write. Each task also
+     gets one private 8 KiB page (its data and user stack) mapped only in its
+     own tree. Everything else is invalid. The root pointer has an upper
+     limit of 0, so a user tree's level-A table is a single descriptor and
+     any user access above 16 MiB faults.
    - TT0 `0xFF008543`: I/O area `0xFFxxxxxx`, cache inhibited, **supervisor
      function codes only**, so user accesses fall through to the user tree and fault.
-5. Isolation tests: one user task per access. A user bus error kills the task,
+5. Isolation tests: one user task, with its own address space, per access.
+   One task touches its private page and yields; the next tasks try to read
+   and write that page while its translations are still fresh. A user bus error kills the task,
    and the kernel records the fault address, PC, SSW and frame format.
    The tests cover own data, own text, kernel data, kernel code, TOS system
    variables, ROM, I/O and Fast RAM.
 6. Runs the scheduler tests:
    - `trap #6`: an empty trap, which measures the raw exception cost;
-   - `trap #0`: yield, two user-mode tasks ping-pong 50,000 times each;
+   - `trap #0`: yield, two user-mode tasks ping-pong 50,000 times each, first
+     as two processes (own trees, CRP reload on every switch), then as two
+     threads (shared tree, no reload);
    - MFP Timer A at 200 Hz: preemptive round robin between two user-mode
      tasks for 2 s, first with compute-only tasks, then with tasks that
      spend most of their time in an empty system call (`trap #7`).
 7. Restores vectors, MFP, MMU and CACR, then prints the log under TOS.
+
+## Address space switch
+
+`sw_load` reloads CRP only when the next task uses another tree (threads
+sharing a tree, and the boot context, skip it):
+
+1. `pmovefd` loads CRP without flushing the ATC.
+2. `pflush #0,#4` drops only the user entries (FC 0-3); supervisor
+   translations stay in the ATC.
+3. The I and D caches are invalidated. The 68030 caches are indexed by
+   logical address, and it is not verified here whether a cache hit is
+   checked by the MMU, so this is a conservative choice. The caches are
+   write-through, so nothing is lost, but they must be refilled.
+
+The isolation test was checked with a negative control: without the
+`pflush`, the next task reads and overwrites the previous task's private
+page through stale ATC entries.
 
 ## Deferred preemption
 
@@ -109,9 +133,9 @@ On real hardware: copy `build/SKEL.PRG` to the Falcon and run it from the deskto
   null-trap loop measured 16 cycles in one build and about 100 in another
   after unrelated code moved. Measure on real hardware.
 - Timings include TOS interrupts (VBL, Timer C, keyboard) and Videl DMA.
-- One user tree is shared by all tasks: tasks are protected from the kernel,
-  not from each other. Per-task trees mean reloading CRP on each switch, which
-  flushes the ATC.
+- The cost of a switch between processes (CRP reload, user ATC flush, cache
+  invalidation) must be measured on real hardware. Whether the cache
+  invalidation is needed must be verified on a real 68030.
 - Only ST-RAM (first 16 MiB) can be granted to user mode for now.
 - Interrupt sources not enabled by TOS (SCC, DSP host port) are not wrapped.
   When the kernel owns their handlers, those handlers must exit through

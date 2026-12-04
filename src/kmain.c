@@ -4,11 +4,12 @@
  * Steps:
  *   1. check the machine (cookies), save the TOS CPU/MMU state;
  *   2. detect Fast RAM;
- *   3. build the supervisor and user MMU trees, install them;
+ *   3. build the supervisor tree and one user tree per task, install them;
  *   4. kernel-side protection tests (supervisor tree);
- *   5. user-side isolation tests: one user task per access, a task that
- *      faults is killed by the kernel and its fault is reported;
- *   6. measure: raw trap cost, cooperative switch cost, preemptive run;
+ *   5. user-side isolation tests, kernel and other tasks: one user task per
+ *      access, a task that faults is killed and its fault is reported;
+ *   6. measure: raw trap cost, switch cost between processes (separate
+ *      trees) and threads (shared tree), preemptive runs;
  *   7. restore everything and return to TOS.
  */
 #include "kernel.h"
@@ -26,11 +27,51 @@ void *buserr_prev;
 
 static uint8_t wp_raw[2 * PAGE_SIZE];
 static struct tcb tasks[MAX_TASKS];
+
+/* Address spaces: one tree per task slot ("process"), plus one tree shared
+ * by slots 0 and 1 for the thread benchmark. Each slot owns one private
+ * 8 KiB page (data at the bottom, user stack at the top), carved out of
+ * kernel memory and mapped only in the trees that are granted it. */
+static struct utree trees[MAX_TASKS];
+static struct utree thread_tree;
+static uint8_t priv_raw[(MAX_TASKS + 1) * PAGE_SIZE];
+
+static uint32_t priv_page(int slot)
+{
+    return (((uint32_t)priv_raw + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1)) +
+           (uint32_t)slot * PAGE_SIZE;
+}
+
+static int setup_address_spaces(void)
+{
+    for (int i = 0; i < MAX_TASKS; i++)
+        if (mmu_utree_init(&trees[i]) ||
+            mmu_utree_map(&trees[i], priv_page(i), priv_page(i) + PAGE_SIZE, 1))
+            return -1;
+    if (mmu_utree_init(&thread_tree) ||
+        mmu_utree_map(&thread_tree, priv_page(0), priv_page(0) + PAGE_SIZE, 1) ||
+        mmu_utree_map(&thread_tree, priv_page(1), priv_page(1) + PAGE_SIZE, 1))
+        return -1;
+    return 0;
+}
+
+/* A task in its own address space. */
+static void spawn(int slot, void (*entry)(uint32_t), uint32_t arg)
+{
+    task_init(&tasks[slot], slot, entry, arg, &trees[slot], priv_page(slot) + PAGE_SIZE);
+}
+
+/* A task in the shared thread address space (slots 0 and 1 only). */
+static void spawn_thread(int slot, void (*entry)(uint32_t), uint32_t arg)
+{
+    task_init(&tasks[slot], slot, entry, arg, &thread_tree, priv_page(slot) + PAGE_SIZE);
+}
 static volatile uint32_t kernel_canary_var;
 static volatile uint32_t kernel_canary_hit;
 
 /* ---- user-accessible data ---------------------------------------------- */
-enum { OP_READ = 1, OP_WRITE = 2, OP_EXEC = 3 };
+enum { OP_READ = 1, OP_WRITE = 2, OP_EXEC = 3, OP_OWNER = 4 };
+#define OWNER_MAGIC 0x0A11CE00u
 
 static volatile uint32_t spin_count[MAX_TASKS] USER_BSS;
 static volatile uint32_t utest_op[MAX_TASKS] USER_BSS;
@@ -66,12 +107,20 @@ USER_TEXT static void task_probe(uint32_t id)
     uint32_t op = utest_op[id];
     volatile uint32_t *a = (volatile uint32_t *)utest_addr[id];
 
-    if (op == OP_READ)
+    if (op == OP_READ) {
         utest_value[id] = *a;
-    else if (op == OP_WRITE)
+    } else if (op == OP_WRITE) {
         *a = 0x55AA55AAu;
-    else
+    } else if (op == OP_OWNER) {
+        /* Touch the private page (loads ATC and caches), let the other
+         * tasks attack it, then check it was not modified. */
+        *a = OWNER_MAGIC;
+        (void)*a;
+        __asm__ volatile("trap #0" ::: "memory");
+        utest_value[id] = *a;
+    } else {
         ((void (*)(void))a)();
+    }
     utest_survived[id] = 1;
 }
 
@@ -132,6 +181,12 @@ static int run_user_tests(uint32_t ttram_size)
     struct utest t[MAX_TASKS];
     int n = 0, i, failed = 0;
 
+    /* Task 0 owns priv_page(0) and yields right after touching it, so tasks
+     * 1 and 2 run while its translations are still fresh in ATC/caches. */
+    t[n++] = (struct utest){ "owner: own page     ", OP_OWNER, priv_page(0), 0 };
+    t[n++] = (struct utest){ "read  other's page  ", OP_READ,  priv_page(0), 1 };
+    t[n++] = (struct utest){ "write other's page  ", OP_WRITE, priv_page(0), 1 };
+    t[n++] = (struct utest){ "read  own page      ", OP_READ,  priv_page(3), 0 };
     t[n++] = (struct utest){ "read  own data      ", OP_READ,  (uint32_t)&spin_count[0], 0 };
     t[n++] = (struct utest){ "write own data      ", OP_WRITE, (uint32_t)&spin_count[0], 0 };
     t[n++] = (struct utest){ "read  own text      ", OP_READ,  (uint32_t)&user_text_canary, 0 };
@@ -152,15 +207,18 @@ static int run_user_tests(uint32_t ttram_size)
         utest_addr[i] = t[i].addr;
         utest_value[i] = 0;
         utest_survived[i] = 0;
-        task_init(&tasks[i], i, task_probe, (uint32_t)i);
+        spawn(i, task_probe, (uint32_t)i);
     }
     sched_setup(tasks, n);
     sched_run();
 
-    klog("user isolation tests (one user task per access):");
+    klog("user isolation tests (one task and one address space per access):");
     for (i = 0; i < n; i++) {
         int faulted = tasks[i].fault_fmt != 0;
         int pass = faulted == t[i].expect_fault && utest_survived[i] == !faulted;
+
+        if (t[i].op == OP_OWNER)
+            pass = pass && utest_value[i] == OWNER_MAGIC;
 
         if (faulted)
             klog("  %s %08x -> killed, fault @%08x pc=%08x ssw=%04x fmt=%x  %s",
@@ -186,19 +244,27 @@ static void bench_null_trap(void)
     report("null trap (trap+rte)", HZ200 - t0, N_NULL_TRAPS);
 }
 
-static void bench_yield(void)
+static void bench_yield(int threads)
 {
-    uint32_t sw0, t0, t1;
+    uint32_t sw0, cr0, t0, t1;
 
-    task_init(&tasks[0], 0, task_yield, N_YIELDS);
-    task_init(&tasks[1], 1, task_yield, N_YIELDS);
+    if (threads) {
+        spawn_thread(0, task_yield, N_YIELDS);
+        spawn_thread(1, task_yield, N_YIELDS);
+    } else {
+        spawn(0, task_yield, N_YIELDS);
+        spawn(1, task_yield, N_YIELDS);
+    }
     sched_setup(tasks, 2);
     sw0 = sched_switches;
+    cr0 = sched_crp_loads;
     t0 = wait_tick();
     sched_run();
     t1 = HZ200;
-    klog("  yield ping-pong: %u switches", sched_switches - sw0);
-    report("yield (trap+save+switch+restore+rte)", t1 - t0, 2u * N_YIELDS);
+    klog("  yield ping-pong, %s: %u switches, %u user tree loads",
+         threads ? "2 threads (shared tree)" : "2 processes (own trees)",
+         sched_switches - sw0, sched_crp_loads - cr0);
+    report(threads ? "  yield, threads" : "  yield, processes", t1 - t0, 2u * N_YIELDS);
 }
 
 static void bench_preempt(const char *what, void (*entry)(uint32_t))
@@ -206,8 +272,8 @@ static void bench_preempt(const char *what, void (*entry)(uint32_t))
     uint32_t sw0, tk0, im0, df0, co0, ticks, sw;
 
     spin_count[0] = spin_count[1] = 0;
-    task_init(&tasks[0], 0, entry, 0);
-    task_init(&tasks[1], 1, entry, 1);
+    spawn(0, entry, 0);
+    spawn(1, entry, 1);
     sched_setup(tasks, 2);
     sched_budget = PREEMPT_TICKS;
     sched_need_resched = 0;
@@ -273,18 +339,21 @@ long kmain(void)
     else
         klog("Fast RAM: none");
 
-    /* -- MMU: supervisor tree (everything) + user tree (granted pages) -- */
+    /* -- MMU: supervisor tree (everything) + one user tree per task -- */
     wp_page = ((uint32_t)wp_raw + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
-    mmu_build(phystop, tt);
-    if (mmu_kernel_protect(wp_page, wp_page + PAGE_SIZE) ||
-        mmu_user_map(ut0, ut1, 0) || mmu_user_map(ub0, ub1, 1)) {
+    if (mmu_build(phystop, tt) ||
+        mmu_kernel_protect(wp_page, wp_page + PAGE_SIZE) ||
+        mmu_user_share(ut0, ut1, 0) || mmu_user_share(ub0, ub1, 1) ||
+        setup_address_spaces()) {
         klog("error: MMU table pool exhausted");
         return -1;
     }
     mmu_install();
     klog("MMU on: TC=%08x TT0=%08x (supervisor FCs only)", mmu_get_tc(), mmu_get_tt0());
-    klog("  user text %08x-%08x (read-only), user data %08x-%08x (read/write)",
+    klog("  shared: user text %08x-%08x (RO), user data %08x-%08x (RW)",
          ut0, ut1, ub0, ub1);
+    klog("  %u user trees, private pages %08x-%08x, table pool left %u bytes",
+         MAX_TASKS + 1, priv_page(0), priv_page(MAX_TASKS), mmu_pool_free_bytes());
     klog("kernel-side tests (supervisor tree):");
     klog("  read  protected page %08x -> %s", wp_page,
          ok(probe_read32((volatile uint32_t *)wp_page, &v) == 0));
@@ -317,7 +386,8 @@ long kmain(void)
     /* -- measurements -- */
     klog("benchmarks (TOS interrupts still active, included in timings):");
     bench_null_trap();
-    bench_yield();
+    bench_yield(0);
+    bench_yield(1);
     bench_preempt("compute tasks", task_spin);
     bench_preempt("syscall-heavy tasks", task_syscall);
 

@@ -17,7 +17,6 @@
 #include "kernel.h"
 
 #define KSTACK_SIZE 4096
-#define USTACK_SIZE 2048
 
 struct tcb sched_boot;
 struct tcb *sched_current = &sched_boot;
@@ -29,18 +28,20 @@ volatile uint32_t sched_need_resched;
 volatile uint32_t sched_immediate;
 volatile uint32_t sched_deferred;
 volatile uint32_t sched_coalesced;
+volatile uint32_t sched_crp_loads;
 
 /* Vectors wrapped so that their return path goes through ret_check. */
 static int wrap_vec[WRAP_COUNT];
 static int wrap_n;
 
 static uint8_t kstacks[MAX_TASKS][KSTACK_SIZE];
-/* User stacks live in the user-accessible section; kernel stacks do not. */
-static uint8_t ustacks[MAX_TASKS][USTACK_SIZE] USER_BSS;
 
-void task_init(struct tcb *t, int slot, void (*entry)(uint32_t), uint32_t arg)
+/* tree: the task's user address space; usp_top: top of its user stack,
+ * which must be writable in that tree. */
+void task_init(struct tcb *t, int slot, void (*entry)(uint32_t), uint32_t arg,
+               struct utree *tree, uint32_t usp_top)
 {
-    uint32_t *usp = (uint32_t *)(((uint32_t)(ustacks[slot] + USTACK_SIZE)) & ~3u);
+    uint32_t *usp = (uint32_t *)(usp_top & ~3u);
     uint16_t *kw = (uint16_t *)(((uint32_t)(kstacks[slot] + KSTACK_SIZE)) & ~3u);
     uint32_t *ksp;
     int i;
@@ -64,6 +65,7 @@ void task_init(struct tcb *t, int slot, void (*entry)(uint32_t), uint32_t arg)
     t->id = (uint32_t)slot;
     t->state = TASK_READY;
     t->fault_addr = t->fault_pc = t->fault_ssw = t->fault_fmt = 0;
+    t->root = tree->root;
 }
 
 void sched_setup(struct tcb *tasks, int n)

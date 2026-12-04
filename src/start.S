@@ -9,6 +9,7 @@
         .equ    TCB_FAULT_PC,   20
         .equ    TCB_FAULT_SSW,  24
         .equ    TCB_FAULT_FMT,  28
+        .equ    TCB_ROOT,       32
 
 | ---------------------------------------------------------------------------
 | PRG entry (user mode, called by the TOS loader)
@@ -71,7 +72,25 @@ sw_load:                                | a0 = next TCB
         addq.l  #1,sched_switches
         clr.l   sched_need_resched      | any switch satisfies a pending request
         move.l  %a0,sched_current
-        move.l  TCB_KSP(%a0),%sp
+| User address space switch, only when the next task uses another tree
+| (threads sharing a tree, and the boot context, skip it).
+        move.l  TCB_ROOT(%a0),%d0
+        beq.s   1f
+        cmp.l   mmu_cur_root,%d0
+        beq.s   1f
+        move.l  %d0,mmu_cur_root
+        move.l  %d0,%a1
+        pmovefd (%a1),%crp              | load CRP without flushing the ATC...
+        pflush  #0,#4                   | ...then drop user entries only (FC 0-3);
+                                        | supervisor translations stay cached
+| The 68030 caches are indexed by logical address. Invalidate them so a
+| line cached for the previous task cannot be hit by the next one without
+| an MMU check (conservative; write-through, so nothing is lost).
+        movec   %cacr,%d0
+        or.w    #0x0808,%d0             | CI | CD
+        movec   %d0,%cacr
+        addq.l  #1,sched_crp_loads
+1:      move.l  TCB_KSP(%a0),%sp
         move.l  (%sp)+,%a0
         move.l  %a0,%usp
         movem.l (%sp)+,%d0-%d7/%a0-%a6
@@ -82,7 +101,7 @@ sw_load:                                | a0 = next TCB
 trap_exit:
         jsr     sched_exit_pick         | d0 = next TCB
         move.l  %d0,%a0
-        bra.s   sw_load
+        bra     sw_load
 
 | trap #6 - empty trap, used to measure raw exception overhead.
         .globl  null_trap
