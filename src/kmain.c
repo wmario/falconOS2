@@ -13,6 +13,7 @@
  *   7. restore everything and return to TOS.
  */
 #include "kernel.h"
+#include "dsp_mac.h"
 
 #define N_NULL_TRAPS    100000u
 #define N_YIELDS        50000u      /* per task */
@@ -235,6 +236,74 @@ static int run_user_tests(uint32_t ttram_size)
     return failed;
 }
 
+/* ---- DSP ---------------------------------------------------------------- */
+static uint32_t lcg_state;
+
+/* Pseudo-random signed 24-bit value. */
+static int32_t rand24(void)
+{
+    lcg_state = lcg_state * 1103515245u + 12345u;
+    return (int32_t)lcg_state >> 8;          /* top 24 bits, sign-extended */
+}
+
+/* Run the MAC module on n pseudo-random pairs; compare with the 68030. */
+static int dsp_mac_check(uint32_t n, uint32_t seed)
+{
+    int64_t ref = 0, got;
+    uint32_t a2, a1, a0;
+    int i;
+
+    lcg_state = seed;
+    if (dsp_call(DSP_MAC_MAC_ENTRY) || dsp_write(n))
+        return -1;
+    for (i = 0; i < (int)n; i++) {
+        int32_t x = rand24(), y = rand24();
+        if (dsp_write((uint32_t)x) || dsp_write((uint32_t)y))
+            return -1;
+        ref += (int64_t)x * y;
+    }
+    if (dsp_read(&a2) || dsp_read(&a1) || dsp_read(&a0) || dsp_call_end())
+        return -1;
+
+    /* A = a2:a1:a0 (8 + 24 + 24 bits); fractional multiply gives 2*x*y. */
+    got = ((int64_t)(int8_t)(a2 & 0xFFu) << 48) | ((int64_t)a1 << 24) | (int64_t)a0;
+    ref *= 2;
+    klog("  mac n=%u: dsp A=%02x:%06x:%06x, 68030 2*sum=%08x%08x  %s",
+         n, a2 & 0xFFu, a1, a0, (uint32_t)((uint64_t)ref >> 32), (uint32_t)ref,
+         ok(got == ref));
+    return got == ref ? 0 : 1;
+}
+
+static int dsp_test(void)
+{
+    static const uint32_t pings[] = { 0x000000u, 0x123456u, 0xFFFFFFu, 0x800000u };
+    uint32_t hello = 0, reply = 0;
+    int r, failed = 0;
+
+    klog("DSP56001 (resident monitor + MAC module):");
+    r = dsp_boot(&hello);
+    klog("  bootstrap monitor (512 words) -> hello %06x  %s",
+         hello, ok(r == 0));
+    if (r)
+        return 1;
+    for (unsigned i = 0; i < sizeof(pings) / sizeof(pings[0]); i++) {
+        r = dsp_ping(pings[i], &reply);
+        klog("  ping %06x -> %06x  %s", pings[i], reply, ok(r == 0));
+        failed += r != 0;
+    }
+    r = dsp_load(DSP_MAC_ADDR, dsp_mac, DSP_MAC_LEN);
+    klog("  load MAC module at P:%04x (%u words)  %s", DSP_MAC_ADDR, DSP_MAC_LEN, ok(r == 0));
+    if (r)
+        return failed + 1;
+    failed += dsp_mac_check(1, 1) != 0;
+    failed += dsp_mac_check(256, 0x1234u) != 0;
+    failed += dsp_mac_check(4096, 0xBEEFu) != 0;
+    r = dsp_ping(0x00C0DEu, &reply);
+    klog("  monitor still alive after module calls -> %s", ok(r == 0));
+    failed += r != 0;
+    return failed;
+}
+
 /* ---- benchmarks -------------------------------------------------------- */
 static void bench_null_trap(void)
 {
@@ -383,6 +452,9 @@ long kmain(void)
     /* -- user isolation -- */
     failed = run_user_tests(tt);
 
+    /* -- DSP -- */
+    failed += dsp_test();
+
     /* -- measurements -- */
     klog("benchmarks (TOS interrupts still active, included in timings):");
     bench_null_trap();
@@ -394,6 +466,7 @@ long kmain(void)
     /* -- back to TOS -- */
     timer_a_stop();
     irq_wrap_remove();
+    dsp_reset();                /* leave the DSP waiting for a bootstrap */
     *vector_slot(timer_vec) = saved_timer;
     for (i = 0; i < 4; i++)
         *vector_slot(trap_vecs[i]) = saved_traps[i];
@@ -401,7 +474,6 @@ long kmain(void)
     mmu_restore_state(&tos_mmu);
     set_cacr(tos_cacr | CACR_CI | CACR_CD);
     klog("TOS state restored (TC=%08x CACR=%08x)", mmu_get_tc(), get_cacr());
-    klog(failed ? "RESULT: %d isolation test(s) FAILED" : "RESULT: all isolation tests passed",
-         failed);
+    klog(failed ? "RESULT: %d test(s) FAILED" : "RESULT: all tests passed", failed);
     return failed ? 1 : 0;
 }

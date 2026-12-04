@@ -41,7 +41,11 @@ and returns.
    - MFP Timer A at 200 Hz: preemptive round robin between two user-mode
      tasks for 2 s, first with compute-only tasks, then with tasks that
      spend most of their time in an empty system call (`trap #7`).
-7. Restores vectors, MFP, MMU and CACR, then prints the log under TOS.
+7. DSP56001: resets the DSP, bootstraps the resident monitor, then loads
+   and calls a multiply-accumulate module. The DSP result is compared with
+   the same computation done on the 68030.
+8. Resets the DSP, restores vectors, MFP, MMU and CACR, then prints the log
+   under TOS.
 
 ## Address space switch
 
@@ -81,6 +85,33 @@ The scheduler counts each tick as immediate (user mode was interrupted),
 deferred (switch done by `ret_check`) or coalesced (merged into a request
 that was still pending). The benchmark checks that every tick is accounted for.
 
+## DSP56001
+
+The DSP runs a small resident monitor (`dsp/monitor.a56`) that owns the
+host port, so code modules can be loaded and called without resetting the
+DSP.
+
+- **Boot:** the 68030 pulses the DSP reset line (YM2149 port A, bit 4).
+  It then sends the 512-word monitor image through the host port. The DSP
+  bootstrap ROM stores it at P:$0000 and starts it, and the monitor answers
+  `HELLO`.
+- **Commands:** `PING x` (reply `x xor $A5A5A5`), `LOAD addr n words...`
+  (store at P:addr, reply n), `CALL addr` (jsr to the module, which talks
+  to the host itself, then reply `DONE`).
+- **Memory:** P:$0000-$00FF is the monitor, P:$0100-$01FF the module area.
+  Only internal DSP RAM is used so far.
+- **MAC module (`dsp/mac.a56`):** receives n pairs (x, y) and returns the
+  56-bit accumulator. The DSP multiplier is fractional, so A = 2 * sum(x*y)
+  for integer inputs. The 68030 checks it with 64-bit arithmetic.
+- **Host side (`src/dsp.c`):** a 24-bit word moves as one long access at
+  0xFFFFA204, which takes two bus cycles. Every wait has a timeout, so a
+  missing or hung DSP gives an error instead of a lockup.
+
+DSP code is assembled with a56 (`scripts/build-a56.sh` builds it from a
+pinned commit of XboxDev/a56). `tools/dsp2c.py` turns the a56 output into C
+headers. The build fails on any a56 warning, for example the 56001 pipeline
+hazard of using an address register right after loading it.
+
 ## User sections
 
 Code and data reachable from user mode are marked in C:
@@ -106,6 +137,9 @@ data section is in BSS and adds nothing to the file.
 | `src/mmu.c` | 68030 MMU tree build / install / restore |
 | `src/ttram.c` | Fast RAM detection |
 | `src/sched.c` | Task creation, run ring, Timer A setup |
+| `src/dsp.c` | DSP host port driver, reset/bootstrap, monitor client |
+| `dsp/monitor.a56`, `dsp/mac.a56` | DSP56001 resident monitor and MAC module |
+| `tools/dsp2c.py` | a56 output to C header |
 | `src/klib.c` | Log (RAM buffer + NatFeats `NF_STDERR`), formatter, mem functions |
 | `src/main.c` | User-mode front end (GEMDOS/XBIOS calls) |
 | `tools/mkprg.py` | Builds the PRG: links twice at different bases, diffs the images to make the relocation table |
@@ -113,12 +147,14 @@ data section is in BSS and adds nothing to the file.
 
 ## Build and run
 
-Requirements (Ubuntu/Debian): `gcc-m68k-linux-gnu`, `binutils-m68k-linux-gnu`, `python3`, `hatari`.
+Requirements (Ubuntu/Debian): `gcc-m68k-linux-gnu`, `binutils-m68k-linux-gnu`,
+`python3`, `hatari`, plus `git`, a host C compiler and `bison` for a56.
 An EmuTOS 512 KiB image (GPL) is expected in `rom/etos512us.img`; it is not
 stored in the repository.
 
 ```sh
 scripts/fetch-emutos.sh               # download EmuTOS 1.3, verify SHA-256
+scripts/build-a56.sh                  # build the DSP56001 assembler (once)
 make                                  # -> build/SKEL.PRG
 scripts/run-hatari.sh                 # window, no Fast RAM
 scripts/run-hatari.sh 16              # 16 MiB Fast RAM
@@ -144,3 +180,8 @@ On real hardware: copy `build/SKEL.PRG` to the Falcon and run it from the deskto
   If the PRG is loaded above 1 MiB, a very small Fast RAM could be missed. The
   kernel logs a warning in that case.
 - Tasks must not call TOS: TOS is not reentrant.
+- The DSP is driven from the kernel only, by polling. It is not yet shared
+  between user tasks (no system call, no ownership or locking), and
+  host-port interrupts and DMA are not used.
+- The DSP is reset before returning to TOS. TOS's own DSP XBIOS state is
+  not saved or restored.

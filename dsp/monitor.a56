@@ -1,0 +1,103 @@
+; monitor.a56 - FalconOS2 resident DSP56001 monitor.
+;
+; Loaded by the DSP bootstrap (512 words from the host port into P:$0000)
+; and started at P:$0000. It owns the host port and runs a command loop,
+; so the 68030 can load code modules ("overlays") and call them without
+; resetting the DSP.
+;
+; Memory use: P:$0000-$00FF monitor, P:$0100-$01FF module area
+; (internal P RAM only; external RAM is not touched yet).
+;
+; Protocol (24-bit words, host <-> DSP):
+;   after start      DSP sends HELLO
+;   CMD_PING  x      DSP replies x xor PING_XOR
+;   CMD_LOAD  a n w1..wn
+;                    stores n words (n >= 1) at P:a, DSP replies n
+;   CMD_CALL  a      DSP calls the module at P:a (jsr). The module talks
+;                    to the host itself, then returns; DSP replies DONE.
+;   other            DSP replies BAD
+
+PBC     equ     $FFE0           ; port B control
+HCR     equ     $FFE8           ; host control
+HSR     equ     $FFE9           ; host status: bit 0 HRDF, bit 1 HTDE
+HRX     equ     $FFEB           ; host receive / transmit data
+
+HELLO   equ     $4D4F4E         ; "MON"
+DONE    equ     $D0D0D0
+BAD     equ     $BADBAD
+PING_XOR equ    $A5A5A5
+
+CMD_PING equ    1
+CMD_LOAD equ    2
+CMD_CALL equ    3
+
+        org     p:$0
+        jmp     start
+
+        org     p:$40
+start
+        movep   #1,x:PBC        ; port B = host interface
+        movep   #0,x:HCR        ; no host interrupts
+        move    #HELLO,x0
+        jsr     send
+
+loop
+        jsr     recv            ; x0 = command
+        move    x0,a
+        move    #CMD_PING,y0
+        cmp     y0,a
+        jeq     ping
+        move    #CMD_LOAD,y0
+        cmp     y0,a
+        jeq     load
+        move    #CMD_CALL,y0
+        cmp     y0,a
+        jeq     call
+        move    #BAD,x0
+        jsr     send
+        jmp     loop
+
+ping
+        jsr     recv
+        move    x0,a
+        move    #PING_XOR,y0
+        eor     y0,a
+        move    a1,x0
+        jsr     send
+        jmp     loop
+
+load
+        jsr     recv
+        move    x0,r0           ; destination address
+        jsr     recv
+        move    x0,y1           ; word count, kept for the reply
+        do      x0,load_end
+        jclr    #0,x:HSR,*
+        movep   x:HRX,p:(r0)+
+load_end
+        move    y1,x0
+        jsr     send
+        jmp     loop
+
+call
+        jsr     recv
+        move    x0,r1
+        nop                     ; pipeline: r1 not usable as address yet
+        jsr     (r1)
+        move    #DONE,x0
+        jsr     send
+        jmp     loop
+
+; x0 <- next word from the host
+recv
+        jclr    #0,x:HSR,*
+        movep   x:HRX,x0
+        rts
+
+; host <- x0
+send
+        jclr    #1,x:HSR,*
+        movep   x0,x:HRX
+        rts
+
+        end

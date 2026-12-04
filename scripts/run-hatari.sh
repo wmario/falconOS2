@@ -20,7 +20,7 @@ if [ -n "$HEADLESS" ]; then
     EXTRA="--run-vbls ${VBLS:-1500} --fast-forward on"
 fi
 
-exec hatari --machine falcon --cpulevel 3 --cpuclock 16 --mmu on --fpu none \
+exec hatari --machine falcon --cpulevel 3 --cpuclock 16 --mmu on --fpu none --dsp emu \
     --cpu-exact on --addr24 "$ADDR24" --tos "$ROM" --memsize 14 --ttram "$TTRAM" \
     --natfeats on --conout 2 --sound off --harddrive build/hd \
     --auto 'C:\SKEL.PRG' $EXTRA "$@"

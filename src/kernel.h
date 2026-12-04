@@ -136,6 +136,16 @@ int  mmu_utree_map(struct utree *t, uint32_t start, uint32_t end, int writable);
 uint32_t mmu_pool_free_bytes(void);
 void mmu_install(void);
 
+/* ---- dsp.c ------------------------------------------------------------- */
+void dsp_reset(void);
+int  dsp_boot(uint32_t *hello);
+int  dsp_write(uint32_t w);
+int  dsp_read(uint32_t *w);
+int  dsp_ping(uint32_t x, uint32_t *reply);
+int  dsp_load(uint32_t addr, const uint32_t *words, uint32_t n);
+int  dsp_call(uint32_t addr);
+int  dsp_call_end(void);
+
 /* ---- sched.c ----------------------------------------------------------- */
 /* Field offsets are mirrored in start.S (TCB_*). */
 struct tcb {

@@ -1,0 +1,32 @@
+; mac.a56 - multiply-accumulate module, called through the monitor.
+;
+; Loaded at P:$0100 (module area). Protocol after CMD_CALL:
+;   host -> DSP   n (n >= 1), then n pairs x, y   (24-bit signed)
+;   DSP -> host   a2, a1, a0  of  A = sum(x * y)
+; The DSP multiplier is fractional, so the 56-bit A holds 2 * sum(x*y)
+; when x and y are read as integers.
+
+HSR     equ     $FFE9
+HRX     equ     $FFEB
+
+        org     p:$100
+mac_entry
+        jclr    #0,x:HSR,*
+        movep   x:HRX,x0        ; n
+        clr     a
+        do      x0,mac_end
+        jclr    #0,x:HSR,*
+        movep   x:HRX,x1
+        jclr    #0,x:HSR,*
+        movep   x:HRX,y1
+        mac     x1,y1,a
+mac_end
+        jclr    #1,x:HSR,*
+        movep   a2,x:HRX
+        jclr    #1,x:HSR,*
+        movep   a1,x:HRX
+        jclr    #1,x:HSR,*
+        movep   a0,x:HRX
+        rts
+
+        end
