@@ -1,0 +1,3 @@
+build/
+rom/*.img
+__pycache__/

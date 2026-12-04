@@ -1,0 +1,96 @@
+# FalconOS skeleton
+
+Kernel skeleton for the Atari Falcon030 (68030 + PMMU, optional Fast RAM),
+started from TOS as a normal `.PRG`. It takes over the machine through
+`Supexec`, runs its tests, restores the TOS state and returns.
+
+## What it does
+
+1. Reads the cookie jar (`_MCH`, `_CPU`, `_FPU`) and `phystop`; requires a 68030.
+2. Saves the TOS CPU state (CACR, TC, CRP, SRP, TT0, TT1).
+3. Detects Fast RAM at `0x01000000` (handles bus errors and 24-bit aliasing,
+   restores every long it touches, data cache disabled while probing).
+4. Installs its own MMU trees: single address space, identity mapping
+   (logical == physical), separate supervisor and user trees.
+   - TC `0x82D08650`: SRE=1, 8 KiB pages, TIA=8 / TIB=6 / TIC=5.
+   - Supervisor tree (SRP): ST-RAM read/write, TOS ROM write-protected,
+     `0x00Fxxxxx` cache inhibited, Fast RAM, holes invalid. One 8 KiB page is
+     write-protected to test protection.
+   - User tree (CRP): only the user sections are mapped. `.text.user` is
+     read-only and `.bss.user` (user data and user stacks) is read/write.
+     Everything else is invalid.
+   - TT0 `0xFF008543`: I/O area `0xFFxxxxxx`, cache inhibited, **supervisor
+     function codes only**, so user accesses fall through to the user tree and fault.
+5. Isolation tests: one user task per access. A user bus error kills the task,
+   and the kernel records the fault address, PC, SSW and frame format.
+   The tests cover own data, own text, kernel data, kernel code, TOS system
+   variables, ROM, I/O and Fast RAM.
+6. Runs the scheduler tests:
+   - `trap #6`: an empty trap, which measures the raw exception cost;
+   - `trap #0`: yield, two user-mode tasks ping-pong 50,000 times each;
+   - MFP Timer A at 200 Hz: preemptive round robin between two user-mode tasks for 2 s.
+7. Restores vectors, MFP, MMU and CACR, then prints the log under TOS.
+
+## User sections
+
+Code and data reachable from user mode are marked in C:
+
+```c
+USER_TEXT static void task(uint32_t arg) { ... }   /* .text.user */
+static uint32_t buffer[64] USER_BSS;               /* .bss.user  */
+```
+
+User code must not call kernel functions (memset, klog, ...): any call
+outside `.text.user` faults. TOS only guarantees an even load address, so
+pages cannot be aligned at link time. `link.ld` therefore surrounds each user
+section with 8 KiB of padding, so no user-visible page can contain kernel
+bytes. The padding costs 16 KiB in the PRG file for the text section; the
+data section is in BSS and adds nothing to the file.
+
+## Layout
+
+| File | Role |
+|---|---|
+| `src/start.S` | PRG entry, kernel stack switch, context switch, Timer A ISR, bus error probes, NatFeats, CACR/VBR/PMMU access |
+| `src/kmain.c` | Orchestration and benchmarks |
+| `src/mmu.c` | 68030 MMU tree build / install / restore |
+| `src/ttram.c` | Fast RAM detection |
+| `src/sched.c` | Task creation, run ring, Timer A setup |
+| `src/klib.c` | Log (RAM buffer + NatFeats `NF_STDERR`), formatter, mem functions |
+| `src/main.c` | User-mode front end (GEMDOS/XBIOS calls) |
+| `tools/mkprg.py` | Builds the PRG: links twice at different bases, diffs the images to make the relocation table |
+| `scripts/run-hatari.sh` | Runs the PRG in Hatari (Falcon, 030, MMU, EmuTOS) |
+
+## Build and run
+
+Requirements (Ubuntu/Debian): `gcc-m68k-linux-gnu`, `binutils-m68k-linux-gnu`, `python3`, `hatari`.
+An EmuTOS 512 KiB image (GPL) is expected in `rom/etos512us.img`; it is not
+stored in the repository.
+
+```sh
+scripts/fetch-emutos.sh               # download EmuTOS 1.3, verify SHA-256
+make                                  # -> build/SKEL.PRG
+scripts/run-hatari.sh                 # window, no Fast RAM
+scripts/run-hatari.sh 16              # 16 MiB Fast RAM
+HEADLESS=1 scripts/run-hatari.sh 16   # no window, log on stdout
+```
+
+On real hardware: copy `build/SKEL.PRG` to the Falcon and run it from the desktop.
+
+## Known limitations
+
+- **Timings measured in Hatari are not reliable for the 68030.** The same
+  null-trap loop measured 16 cycles in one build and about 100 in another
+  after unrelated code moved. Measure on real hardware.
+- Timings include TOS interrupts (VBL, Timer C, keyboard) and Videl DMA.
+- One user tree is shared by all tasks: tasks are protected from the kernel,
+  not from each other. Per-task trees mean reloading CRP on each switch, which
+  flushes the ATC.
+- Only ST-RAM (first 16 MiB) can be granted to user mode for now.
+- A tick that lands in supervisor mode is skipped, not deferred (this is the
+  "405 ticks for 400 slices" effect). A `need_resched` flag checked on return
+  to user mode would fix it.
+- Fast RAM presence is probed at `0x01000000 + (address of a scratch variable)`.
+  If the PRG is loaded above 1 MiB, a very small Fast RAM could be missed. The
+  kernel logs a warning in that case.
+- Tasks must not call TOS: TOS is not reentrant.

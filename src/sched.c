@@ -1,0 +1,110 @@
+/*
+ * sched.c - round-robin scheduler and MFP Timer A tick.
+ *
+ * The context switch itself lives in start.S (sw_save/sw_load). Tasks run
+ * in user mode, each with its own user stack and kernel (supervisor) stack.
+ * A user task that faults is terminated by the bus error handler.
+ * The boot context (kmain) is not in the run ring: sched_run() switches
+ * from it to the first task, and the scheduler returns to it when the tick
+ * budget is exhausted or when every task has exited.
+ */
+#include "kernel.h"
+
+#define KSTACK_SIZE 4096
+#define USTACK_SIZE 2048
+
+struct tcb sched_boot;
+struct tcb *sched_current = &sched_boot;
+volatile uint32_t sched_force_boot;
+volatile uint32_t sched_budget;
+volatile uint32_t sched_ticks;
+volatile uint32_t sched_switches;
+
+static uint8_t kstacks[MAX_TASKS][KSTACK_SIZE];
+/* User stacks live in the user-accessible section; kernel stacks do not. */
+static uint8_t ustacks[MAX_TASKS][USTACK_SIZE] USER_BSS;
+
+void task_init(struct tcb *t, int slot, void (*entry)(uint32_t), uint32_t arg)
+{
+    uint32_t *usp = (uint32_t *)(((uint32_t)(ustacks[slot] + USTACK_SIZE)) & ~3u);
+    uint16_t *kw = (uint16_t *)(((uint32_t)(kstacks[slot] + KSTACK_SIZE)) & ~3u);
+    uint32_t *ksp;
+    int i;
+
+    /* User stack: as if entry(arg) had been called from task_exit_stub. */
+    *--usp = arg;
+    *--usp = (uint32_t)task_exit_stub;
+
+    /* Format $0 exception frame: SR, PC, format/vector word. */
+    *--kw = 0x0000;                         /* format 0, vector offset 0 */
+    *--kw = (uint16_t)((uint32_t)entry & 0xFFFFu);
+    *--kw = (uint16_t)((uint32_t)entry >> 16);
+    *--kw = 0x0000;                         /* SR: user mode, IPL 0 */
+
+    ksp = (uint32_t *)kw;
+    for (i = 0; i < 15; i++)                /* d0-d7, a0-a6 */
+        *--ksp = 0;
+    *--ksp = (uint32_t)usp;                 /* USP */
+
+    t->ksp = (uint32_t)ksp;
+    t->id = (uint32_t)slot;
+    t->state = TASK_READY;
+    t->fault_addr = t->fault_pc = t->fault_ssw = t->fault_fmt = 0;
+}
+
+void sched_setup(struct tcb *tasks, int n)
+{
+    for (int i = 0; i < n; i++)
+        tasks[i].next = &tasks[(i + 1) % n];
+    sched_boot.next = &tasks[0];
+    sched_current = &sched_boot;
+    sched_force_boot = 0;
+}
+
+/* Switch from the boot context to the tasks; returns when the scheduler
+ * hands control back. trap #0 preserves all registers. */
+void sched_run(void)
+{
+    __asm__ volatile("trap #0" ::: "memory", "cc");
+}
+
+/* Called by trap #4 (task exit): unlink the current task, pick the next. */
+struct tcb *sched_exit_pick(void)
+{
+    struct tcb *cur = sched_current, *p = cur;
+
+    cur->state = TASK_DEAD;
+    if (cur->next == cur)
+        return &sched_boot;
+    while (p->next != cur)
+        p = p->next;
+    p->next = cur->next;
+    return cur->next;
+}
+
+/* 2.4576 MHz / 64 / 192 = 200 Hz */
+void timer_a_start(void)
+{
+    uint16_t sr = irq_save();
+    int vec = (MFP(MFP_VR) & 0xF0) + MFP_TIMER_A_CH;
+
+    MFP(MFP_TACR) = 0;
+    *vector_slot(vec) = (void *)timer_a_isr;
+    MFP(MFP_TADR) = 192;
+    MFP(MFP_TACR) = 5;                      /* delay mode, prescaler 64 */
+    MFP(MFP_IERA) |= MFP_TIMER_A_BIT;
+    MFP(MFP_IMRA) |= MFP_TIMER_A_BIT;
+    irq_restore(sr);
+}
+
+void timer_a_stop(void)
+{
+    uint16_t sr = irq_save();
+
+    MFP(MFP_TACR) = 0;
+    MFP(MFP_IERA) &= (uint8_t)~MFP_TIMER_A_BIT;
+    MFP(MFP_IMRA) &= (uint8_t)~MFP_TIMER_A_BIT;
+    MFP(MFP_IPRA) = (uint8_t)~MFP_TIMER_A_BIT;  /* writing 0 clears a bit */
+    MFP(MFP_ISRA) = (uint8_t)~MFP_TIMER_A_BIT;
+    irq_restore(sr);
+}

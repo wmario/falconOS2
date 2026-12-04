@@ -1,0 +1,312 @@
+/*
+ * kmain.c - kernel skeleton entry (supervisor mode, entered via Supexec).
+ *
+ * Steps:
+ *   1. check the machine (cookies), save the TOS CPU/MMU state;
+ *   2. detect Fast RAM;
+ *   3. build the supervisor and user MMU trees, install them;
+ *   4. kernel-side protection tests (supervisor tree);
+ *   5. user-side isolation tests: one user task per access, a task that
+ *      faults is killed by the kernel and its fault is reported;
+ *   6. measure: raw trap cost, cooperative switch cost, preemptive run;
+ *   7. restore everything and return to TOS.
+ */
+#include "kernel.h"
+
+#define N_NULL_TRAPS    100000u
+#define N_YIELDS        50000u      /* per task */
+#define PREEMPT_TICKS   400u        /* 2 s at 200 Hz */
+#define PAGE_SIZE       8192u
+
+#define ID(a, b, c, d)  (((uint32_t)(a) << 24) | ((uint32_t)(b) << 16) | \
+                         ((uint32_t)(c) << 8) | (uint32_t)(d))
+
+uint32_t vbr_base;
+void *buserr_prev;
+
+static uint8_t wp_raw[2 * PAGE_SIZE];
+static struct tcb tasks[MAX_TASKS];
+static volatile uint32_t kernel_canary_var;
+static volatile uint32_t kernel_canary_hit;
+
+/* ---- user-accessible data ---------------------------------------------- */
+enum { OP_READ = 1, OP_WRITE = 2, OP_EXEC = 3 };
+
+static volatile uint32_t spin_count[MAX_TASKS] USER_BSS;
+static volatile uint32_t utest_op[MAX_TASKS] USER_BSS;
+static volatile uint32_t utest_addr[MAX_TASKS] USER_BSS;
+static volatile uint32_t utest_value[MAX_TASKS] USER_BSS;
+static volatile uint32_t utest_survived[MAX_TASKS] USER_BSS;
+
+/* ---- user-mode task bodies (must only touch USER_BSS / USER_TEXT) ------ */
+USER_TEXT static void task_spin(uint32_t id)
+{
+    for (;;)
+        spin_count[id]++;
+}
+
+USER_TEXT static void task_yield(uint32_t n)
+{
+    while (n--)
+        __asm__ volatile("trap #0" ::: "memory");
+}
+
+USER_TEXT static void task_probe(uint32_t id)
+{
+    uint32_t op = utest_op[id];
+    volatile uint32_t *a = (volatile uint32_t *)utest_addr[id];
+
+    if (op == OP_READ)
+        utest_value[id] = *a;
+    else if (op == OP_WRITE)
+        *a = 0x55AA55AAu;
+    else
+        ((void (*)(void))a)();
+    utest_survived[id] = 1;
+}
+
+/* Kernel function a user task tries to call in the exec test. */
+static void kernel_canary(void)
+{
+    kernel_canary_hit = 1;
+}
+
+/* ---- helpers ----------------------------------------------------------- */
+static int cookie_find(uint32_t id, uint32_t *val)
+{
+    uint32_t *jar = P_COOKIES;
+
+    if (!jar)
+        return 0;
+    for (; jar[0]; jar += 2) {
+        if (jar[0] == id) {
+            *val = jar[1];
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static uint32_t wait_tick(void)
+{
+    uint32_t t = HZ200;
+    while (HZ200 == t)
+        ;
+    return HZ200;
+}
+
+static void report(const char *what, uint32_t ticks, uint32_t ops)
+{
+    uint32_t us_x100 = ticks * 500000u / ops;          /* 1 tick = 5000 us */
+    uint32_t cycles = ticks * (CPU_HZ / 200u) / ops;
+
+    klog("  %s: %u ops / %u ticks = %u.%02u us/op (~%u cycles @16MHz)",
+         what, ops, ticks, us_x100 / 100u, us_x100 % 100u, cycles);
+}
+
+static const char *ok(int cond)
+{
+    return cond ? "OK" : "FAILED";
+}
+
+/* ---- user isolation tests ---------------------------------------------- */
+struct utest {
+    const char *name;
+    uint32_t op;
+    uint32_t addr;
+    int expect_fault;
+};
+
+static int run_user_tests(uint32_t ttram_size)
+{
+    struct utest t[MAX_TASKS];
+    int n = 0, i, failed = 0;
+
+    t[n++] = (struct utest){ "read  own data      ", OP_READ,  (uint32_t)&spin_count[0], 0 };
+    t[n++] = (struct utest){ "write own data      ", OP_WRITE, (uint32_t)&spin_count[0], 0 };
+    t[n++] = (struct utest){ "read  own text      ", OP_READ,  (uint32_t)&user_text_canary, 0 };
+    t[n++] = (struct utest){ "write own text      ", OP_WRITE, (uint32_t)&user_text_canary, 1 };
+    t[n++] = (struct utest){ "read  kernel data   ", OP_READ,  (uint32_t)&sched_switches, 1 };
+    t[n++] = (struct utest){ "write kernel data   ", OP_WRITE, (uint32_t)&kernel_canary_var, 1 };
+    t[n++] = (struct utest){ "exec  kernel code   ", OP_EXEC,  (uint32_t)kernel_canary, 1 };
+    t[n++] = (struct utest){ "read  TOS sysvar 4BA", OP_READ,  0x4BAu, 1 };
+    t[n++] = (struct utest){ "read  TOS ROM       ", OP_READ,  0x00E00000u, 1 };
+    t[n++] = (struct utest){ "read  I/O FFFF8200  ", OP_READ,  0xFFFF8200u, 1 };
+    if (ttram_size)
+        t[n++] = (struct utest){ "read  Fast RAM      ", OP_READ, TTRAM_BASE, 1 };
+
+    kernel_canary_var = 0;
+    kernel_canary_hit = 0;
+    for (i = 0; i < n; i++) {
+        utest_op[i] = t[i].op;
+        utest_addr[i] = t[i].addr;
+        utest_value[i] = 0;
+        utest_survived[i] = 0;
+        task_init(&tasks[i], i, task_probe, (uint32_t)i);
+    }
+    sched_setup(tasks, n);
+    sched_run();
+
+    klog("user isolation tests (one user task per access):");
+    for (i = 0; i < n; i++) {
+        int faulted = tasks[i].fault_fmt != 0;
+        int pass = faulted == t[i].expect_fault && utest_survived[i] == !faulted;
+
+        if (faulted)
+            klog("  %s %08x -> killed, fault @%08x pc=%08x ssw=%04x fmt=%x  %s",
+                 t[i].name, t[i].addr, tasks[i].fault_addr, tasks[i].fault_pc,
+                 tasks[i].fault_ssw, tasks[i].fault_fmt, ok(pass));
+        else
+            klog("  %s %08x -> allowed (value %08x)  %s",
+                 t[i].name, t[i].addr, utest_value[i], ok(pass));
+        failed += !pass;
+    }
+    klog("  kernel canary untouched -> %s",
+         ok(kernel_canary_var == 0 && kernel_canary_hit == 0 &&
+            user_text_canary == 0x0C0FFEE0u));
+    return failed;
+}
+
+/* ---- benchmarks -------------------------------------------------------- */
+static void bench_null_trap(void)
+{
+    uint32_t t0 = wait_tick();
+    for (uint32_t i = 0; i < N_NULL_TRAPS; i++)
+        __asm__ volatile("trap #6" ::: "memory");
+    report("null trap (trap+rte)", HZ200 - t0, N_NULL_TRAPS);
+}
+
+static void bench_yield(void)
+{
+    uint32_t sw0, t0, t1;
+
+    task_init(&tasks[0], 0, task_yield, N_YIELDS);
+    task_init(&tasks[1], 1, task_yield, N_YIELDS);
+    sched_setup(tasks, 2);
+    sw0 = sched_switches;
+    t0 = wait_tick();
+    sched_run();
+    t1 = HZ200;
+    klog("  yield ping-pong: %u switches", sched_switches - sw0);
+    report("yield (trap+save+switch+restore+rte)", t1 - t0, 2u * N_YIELDS);
+}
+
+static void bench_preempt(void)
+{
+    uint32_t sw0, tk0;
+
+    spin_count[0] = spin_count[1] = 0;
+    task_init(&tasks[0], 0, task_spin, 0);
+    task_init(&tasks[1], 1, task_spin, 1);
+    sched_setup(tasks, 2);
+    sched_budget = PREEMPT_TICKS;
+    sw0 = sched_switches;
+    tk0 = sched_ticks;
+    timer_a_start();
+    sched_run();
+    timer_a_stop();
+    klog("  preemptive: %u ticks, %u switches, task0=%u task1=%u iterations",
+         sched_ticks - tk0, sched_switches - sw0, spin_count[0], spin_count[1]);
+}
+
+/* ---- entry ------------------------------------------------------------- */
+long kmain(void)
+{
+    static const int trap_vecs[3] = { VEC_TRAP(0), VEC_TRAP(4), VEC_TRAP(6) };
+    static void (*const trap_handlers[3])(void) = { sw_save, trap_exit, null_trap };
+    void *saved_traps[3], *saved_timer;
+    struct mmu_state tos_mmu;
+    uint32_t mch = 0, cpu = 0, fpu = 0, phystop, tos_cacr, tt, wp_page, v;
+    uint32_t ut0 = (uint32_t)__utext_start, ut1 = (uint32_t)__utext_end;
+    uint32_t ub0 = (uint32_t)__ubss_start, ub1 = (uint32_t)__ubss_end;
+    int timer_vec, i, failed = 0;
+
+    vbr_base = get_vbr();
+    klog_init();
+    klog("FalconOS skeleton: kernel entered, VBR=%08x", vbr_base);
+
+    cookie_find(ID('_', 'M', 'C', 'H'), &mch);
+    cookie_find(ID('_', 'C', 'P', 'U'), &cpu);
+    cookie_find(ID('_', 'F', 'P', 'U'), &fpu);
+    phystop = PHYSTOP;
+    klog("machine: _MCH=%08x _CPU=%u _FPU=%08x ST-RAM=%u KiB",
+         mch, cpu, fpu, phystop >> 10);
+    if (cpu != 30) {
+        klog("error: this skeleton requires a 68030");
+        return -1;
+    }
+    if (mch != 0x00030000u)
+        klog("warning: not a Falcon030 (_MCH), continuing anyway");
+
+    tos_cacr = get_cacr();
+    mmu_save_state(&tos_mmu);
+    klog("TOS state: CACR=%08x TC=%08x CRP=%08x:%08x TT0=%08x TT1=%08x",
+         tos_cacr, tos_mmu.tc, tos_mmu.crp[0], tos_mmu.crp[1],
+         tos_mmu.tt0, tos_mmu.tt1);
+
+    /* -- Fast RAM -- */
+    tt = ttram_probe();
+    if (tt)
+        klog("Fast RAM: %u MiB at %08x", tt >> 20, TTRAM_BASE);
+    else
+        klog("Fast RAM: none");
+
+    /* -- MMU: supervisor tree (everything) + user tree (granted pages) -- */
+    wp_page = ((uint32_t)wp_raw + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+    mmu_build(phystop, tt);
+    if (mmu_kernel_protect(wp_page, wp_page + PAGE_SIZE) ||
+        mmu_user_map(ut0, ut1, 0) || mmu_user_map(ub0, ub1, 1)) {
+        klog("error: MMU table pool exhausted");
+        return -1;
+    }
+    mmu_install();
+    klog("MMU on: TC=%08x TT0=%08x (supervisor FCs only)", mmu_get_tc(), mmu_get_tt0());
+    klog("  user text %08x-%08x (read-only), user data %08x-%08x (read/write)",
+         ut0, ut1, ub0, ub1);
+    klog("kernel-side tests (supervisor tree):");
+    klog("  read  protected page %08x -> %s", wp_page,
+         ok(probe_read32((volatile uint32_t *)wp_page, &v) == 0));
+    klog("  write protected page %08x -> bus error %s", wp_page,
+         ok(probe_write32((volatile uint32_t *)wp_page, 0x12345678u) == 1));
+    klog("  read unmapped 40000000 -> bus error %s",
+         ok(probe_read32((volatile uint32_t *)0x40000000u, &v) == 1));
+    klog("  read user data %08x -> %s", ub0,
+         ok(probe_read32((volatile uint32_t *)ub0, &v) == 0));
+    if (tt)
+        klog("  write/read last Fast RAM long -> %s",
+             ok(probe_write32((volatile uint32_t *)(TTRAM_BASE + tt - 4), 0xFA57u) == 0 &&
+                probe_read32((volatile uint32_t *)(TTRAM_BASE + tt - 4), &v) == 0 &&
+                v == 0xFA57u));
+
+    /* -- vectors -- */
+    timer_vec = (MFP(MFP_VR) & 0xF0) + MFP_TIMER_A_CH;
+    saved_timer = *vector_slot(timer_vec);
+    buserr_prev = *vector_slot(VEC_BUSERR);
+    *vector_slot(VEC_BUSERR) = (void *)buserr_isr;
+    for (i = 0; i < 3; i++) {
+        saved_traps[i] = *vector_slot(trap_vecs[i]);
+        *vector_slot(trap_vecs[i]) = (void *)trap_handlers[i];
+    }
+
+    /* -- user isolation -- */
+    failed = run_user_tests(tt);
+
+    /* -- measurements -- */
+    klog("benchmarks (TOS interrupts still active, included in timings):");
+    bench_null_trap();
+    bench_yield();
+    bench_preempt();
+
+    /* -- back to TOS -- */
+    timer_a_stop();
+    *vector_slot(timer_vec) = saved_timer;
+    for (i = 0; i < 3; i++)
+        *vector_slot(trap_vecs[i]) = saved_traps[i];
+    *vector_slot(VEC_BUSERR) = buserr_prev;
+    mmu_restore_state(&tos_mmu);
+    set_cacr(tos_cacr | CACR_CI | CACR_CD);
+    klog("TOS state restored (TC=%08x CACR=%08x)", mmu_get_tc(), get_cacr());
+    klog(failed ? "RESULT: %d isolation test(s) FAILED" : "RESULT: all isolation tests passed",
+         failed);
+    return failed ? 1 : 0;
+}
