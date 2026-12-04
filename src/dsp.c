@@ -131,3 +131,186 @@ int dsp_call_end(void)
         return -1;
     return done == DSP_MONITOR_DONE ? 0 : -2;
 }
+
+/* ---- sharing between user tasks (trap #5) -------------------------------
+ *
+ * One task owns the DSP at a time. Ownership is the only lock: the kernel
+ * never blocks a task, so ACQUIRE on a busy DSP returns DSP_EBUSY and the
+ * task yields and retries (there are no wait queues yet).
+ *
+ * User buffers are copied with moves (copy_from_user/copy_to_user), so the
+ * MMU checks them against the caller's own user tree: a buffer the task
+ * could not touch itself gives DSP_EFAULT instead of a kernel fault.
+ *
+ * The DSP state is unknown when an owner dies (exit or fault) in the
+ * middle of a module protocol, or when RELEASE finds the monitor silent.
+ * The DSP is then marked dirty and the next ACQUIRE reboots the monitor.
+ * Nothing is done in the exit path itself, which must stay short.
+ */
+#define XFER_CHUNK 32u                  /* longs copied per user access */
+
+struct tcb *dsp_owner;
+uint32_t dsp_reboots;
+uint32_t dsp_forced_releases;
+uint32_t dsp_dirty = 1;                 /* not booted yet */
+
+/* Called when a task dies (sched_exit_pick). */
+void dsp_task_gone(struct tcb *t)
+{
+    if (dsp_owner == t) {
+        dsp_owner = NULL;
+        dsp_dirty = 1;
+        dsp_forced_releases++;
+    }
+}
+
+static int module_range_ok(uint32_t addr, uint32_t n)
+{
+    return addr >= DSP_MODULE_BASE && addr < DSP_MODULE_END &&
+           n <= DSP_MODULE_END - addr;
+}
+
+static long sys_acquire(void)
+{
+    uint32_t hello;
+
+    if (dsp_owner == sched_current)
+        return 0;
+    if (dsp_owner)
+        return DSP_EBUSY;
+    if (dsp_dirty) {
+        dsp_reboots++;
+        if (dsp_boot(&hello))
+            return DSP_EIO;             /* stays dirty, stays free */
+        dsp_dirty = 0;
+    }
+    dsp_owner = sched_current;
+    return 0;
+}
+
+/* Drop the words the module left for the host, then check the monitor
+ * answers. A module still running would eat the ping or answer garbage. */
+static long sys_release(void)
+{
+    uint32_t w, n;
+
+    for (n = 0; n < 4096 && (DSPH(DSPH_ISR) & ISR_RXDF); n++)
+        w = DSPH_DATA;
+    (void)w;
+    if (dsp_ping(0x5AFE00u, &w))
+        dsp_dirty = 1;
+    dsp_owner = NULL;
+    return 0;
+}
+
+/*
+ * Check a whole user buffer before talking to the DSP, so a bad buffer
+ * gives EFAULT without leaving the module protocol half done (or words
+ * read from the DSP and lost). One long per chunk plus the last one cover
+ * every page, since a page holds 2048 longs. For a writable check each
+ * probed long is read and written back unchanged.
+ */
+static int user_check(const uint32_t *ubuf, uint32_t n, int write)
+{
+    uint32_t v;
+
+    if (n == 0)
+        return 0;
+    if ((uint32_t)ubuf & 3u || n > 0x3FFFFFFFu ||
+        (uint32_t)ubuf + 4u * n < (uint32_t)ubuf)
+        return -1;
+    for (uint32_t i = 0;; i += XFER_CHUNK) {
+        const uint32_t *p = ubuf + (i < n ? i : n - 1);
+        if (copy_from_user(&v, p, 1) ||
+            (write && copy_to_user((uint32_t *)p, &v, 1)))
+            return -1;
+        if (i >= n)
+            return 0;
+    }
+}
+
+static long sys_send(const uint32_t *ubuf, uint32_t n)
+{
+    uint32_t chunk[XFER_CHUNK];
+
+    if (user_check(ubuf, n, 0))
+        return DSP_EFAULT;
+
+    while (n) {
+        uint32_t k = n < XFER_CHUNK ? n : XFER_CHUNK;
+        if (copy_from_user(chunk, ubuf, k))
+            return DSP_EFAULT;
+        for (uint32_t i = 0; i < k; i++)
+            if (dsp_write(chunk[i]))
+                return DSP_EIO;
+        ubuf += k;
+        n -= k;
+    }
+    return 0;
+}
+
+static long sys_recv(uint32_t *ubuf, uint32_t n)
+{
+    uint32_t chunk[XFER_CHUNK];
+
+    if (user_check(ubuf, n, 1))
+        return DSP_EFAULT;
+
+    while (n) {
+        uint32_t k = n < XFER_CHUNK ? n : XFER_CHUNK;
+        for (uint32_t i = 0; i < k; i++)
+            if (dsp_read(&chunk[i]))
+                return DSP_EIO;
+        if (copy_to_user(ubuf, chunk, k))
+            return DSP_EFAULT;
+        ubuf += k;
+        n -= k;
+    }
+    return 0;
+}
+
+static long sys_load(uint32_t addr, const uint32_t *ubuf, uint32_t n)
+{
+    uint32_t ack;
+    long r;
+
+    if (n == 0 || !module_range_ok(addr, n))
+        return DSP_EINVAL;
+    if (user_check(ubuf, n, 0))
+        return DSP_EFAULT;
+    if (dsp_write(DSP_MONITOR_CMD_LOAD) || dsp_write(addr) || dsp_write(n))
+        return DSP_EIO;
+    r = sys_send(ubuf, n);
+    if (r)
+        return r;
+    if (dsp_read(&ack))
+        return DSP_EIO;
+    return ack == n ? 0 : DSP_EIO;
+}
+
+long dsp_syscall(long op, long a, long b, long c)
+{
+    if (op == DSP_SYS_ACQUIRE)
+        return sys_acquire();
+    if (dsp_owner != sched_current)
+        return DSP_EPERM;
+
+    switch (op) {
+    case DSP_SYS_RELEASE:
+        return sys_release();
+    case DSP_SYS_LOAD:
+        return sys_load((uint32_t)a, (const uint32_t *)b, (uint32_t)c);
+    case DSP_SYS_CALL:
+        if (!module_range_ok((uint32_t)a, 1))
+            return DSP_EINVAL;
+        return dsp_call((uint32_t)a) ? DSP_EIO : 0;
+    case DSP_SYS_SEND:
+        return sys_send((const uint32_t *)a, (uint32_t)b);
+    case DSP_SYS_RECV:
+        return sys_recv((uint32_t *)a, (uint32_t)b);
+    case DSP_SYS_END:
+        return dsp_call_end() ? DSP_EIO : 0;
+    default:
+        return DSP_EINVAL;
+    }
+}

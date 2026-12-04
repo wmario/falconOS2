@@ -90,6 +90,7 @@ struct tcb *sched_exit_pick(void)
     struct tcb *cur = sched_current, *p = cur;
 
     cur->state = TASK_DEAD;
+    dsp_task_gone(cur);
     if (cur->next == cur)
         return &sched_boot;
     while (p->next != cur)

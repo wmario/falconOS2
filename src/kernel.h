@@ -146,6 +146,38 @@ int  dsp_load(uint32_t addr, const uint32_t *words, uint32_t n);
 int  dsp_call(uint32_t addr);
 int  dsp_call_end(void);
 
+/* DSP sharing between user tasks: trap #5, d0 = operation, d1-d3 = args,
+ * result in d0 (0 or a negative DSP_E* code). One task owns the DSP at a
+ * time; every operation except ACQUIRE requires ownership. ACQUIRE never
+ * blocks: a busy DSP returns DSP_EBUSY and the task yields and retries. */
+enum {
+    DSP_SYS_ACQUIRE = 1,    /* -> 0, EBUSY, EIO (monitor reboot failed) */
+    DSP_SYS_RELEASE = 2,    /* -> 0 */
+    DSP_SYS_LOAD    = 3,    /* d1 = P addr, d2 = user words, d3 = n */
+    DSP_SYS_CALL    = 4,    /* d1 = P addr of the module entry */
+    DSP_SYS_SEND    = 5,    /* d1 = user words, d2 = n */
+    DSP_SYS_RECV    = 6,    /* d1 = user words, d2 = n */
+    DSP_SYS_END     = 7,    /* wait for the monitor's DONE after a CALL */
+};
+#define DSP_EPERM   (-1)    /* caller does not own the DSP */
+#define DSP_EIO     (-5)    /* host port timeout or protocol error */
+#define DSP_EBUSY   (-16)   /* owned by another task */
+#define DSP_EFAULT  (-14)   /* user buffer not accessible to the caller */
+#define DSP_EINVAL  (-22)   /* bad operation or address outside the module area */
+#define DSP_MODULE_BASE 0x0100u     /* P:$0100-$01FF, see dsp/monitor.a56 */
+#define DSP_MODULE_END  0x0200u
+
+struct tcb;
+extern struct tcb *dsp_owner;
+extern uint32_t dsp_reboots;            /* monitor reboots done by ACQUIRE */
+extern uint32_t dsp_forced_releases;    /* owner died without RELEASE */
+extern uint32_t dsp_dirty;              /* DSP state unknown: reboot on ACQUIRE */
+long dsp_syscall(long op, long a, long b, long c);
+void dsp_task_gone(struct tcb *t);
+void dsp_trap(void);                    /* start.S: trap #5 entry */
+int  copy_from_user(uint32_t *dst, const uint32_t *usrc, uint32_t nlongs);
+int  copy_to_user(uint32_t *udst, const uint32_t *src, uint32_t nlongs);
+
 /* ---- sched.c ----------------------------------------------------------- */
 /* Field offsets are mirrored in start.S (TCB_*). */
 struct tcb {

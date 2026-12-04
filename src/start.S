@@ -175,8 +175,82 @@ buserr_isr:
         move.l  %d0,TCB_FAULT_FMT(%a0)
         bra     trap_exit
 .Lbe_kernel:
+| A fault inside copy_from_user/copy_to_user (moves to a user address the
+| caller's tree does not grant): abandon the frame and return -1 from the
+| copy function. Any other supervisor fault goes to TOS.
+        move.l  %d0,-(%sp)
+        move.l  6(%sp),%d0              | stacked PC
+        cmp.l   #uaccess_start,%d0
+        blo.s   1f
+        cmp.l   #uaccess_end,%d0
+        bhs.s   1f
+        move.l  uaccess_sp,%sp
+        moveq   #-1,%d0
+        rts
+1:      move.l  (%sp)+,%d0
         move.l  buserr_prev,-(%sp)
         rts
+
+| ---------------------------------------------------------------------------
+| int copy_from_user(uint32_t *dst, const uint32_t *usrc, uint32_t nlongs)
+| int copy_to_user(uint32_t *udst, const uint32_t *src, uint32_t nlongs)
+| The user side is accessed with moves and function code 1 (user data), so
+| the MMU checks it against the current user tree (CRP), and TT0, which only
+| matches supervisor function codes, does not open the I/O area.
+| Return 0, or -1 on a fault (through buserr_isr). Not reentrant: called
+| from system calls only, which never nest.
+| ---------------------------------------------------------------------------
+        .globl  copy_from_user, copy_to_user
+uaccess_start:
+copy_from_user:
+        move.l  %sp,uaccess_sp
+        move.l  4(%sp),%a1
+        move.l  8(%sp),%a0
+        move.l  12(%sp),%d1
+        moveq   #1,%d0
+        movec   %d0,%sfc
+        bra.s   2f
+1:      moves.l (%a0)+,%d0
+        move.l  %d0,(%a1)+
+2:      subq.l  #1,%d1
+        bcc.s   1b
+        moveq   #0,%d0
+        rts
+
+copy_to_user:
+        move.l  %sp,uaccess_sp
+        move.l  4(%sp),%a1
+        move.l  8(%sp),%a0
+        move.l  12(%sp),%d1
+        moveq   #1,%d0
+        movec   %d0,%dfc
+        bra.s   2f
+1:      move.l  (%a0)+,%d0
+        moves.l %d0,(%a1)+
+2:      subq.l  #1,%d1
+        bcc.s   1b
+        nop                             | let the last write fault here
+        moveq   #0,%d0
+        rts
+uaccess_end:
+
+| ---------------------------------------------------------------------------
+| trap #5 - DSP system call: d0 = operation, d1-d3 = arguments, result in d0.
+| Every other register is preserved. Long operations (monitor reboot, big
+| transfers) run with interrupts enabled; a tick that lands here is deferred
+| to ret_check like for any system call.
+| ---------------------------------------------------------------------------
+        .globl  dsp_trap
+dsp_trap:
+        movem.l %d1/%a0-%a1,-(%sp)      | C scratch registers (d0 is the result)
+        move.l  %d3,-(%sp)
+        move.l  %d2,-(%sp)
+        move.l  %d1,-(%sp)
+        move.l  %d0,-(%sp)
+        jsr     dsp_syscall
+        lea     16(%sp),%sp
+        movem.l (%sp)+,%d1/%a0-%a1
+        bra     ret_check
 
 | ---------------------------------------------------------------------------
 | User-mode text: the only code a user task may execute besides its own.
@@ -385,6 +459,8 @@ nf_version_name:
 wrap_orig:
         .space  4*WRAP_COUNT
 tos_ssp_save:
+        .space  4
+uaccess_sp:
         .space  4
 ustack:
         .space  8192

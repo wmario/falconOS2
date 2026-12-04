@@ -304,6 +304,237 @@ static int dsp_test(void)
     return failed;
 }
 
+/* ---- DSP sharing between user tasks ------------------------------------- */
+#define SHARE_PAIRS     64u
+#define SHARE_ROUNDS    20u
+#define SHARE_IN_WORDS  (1u + 2u * SHARE_PAIRS)     /* n, then the pairs */
+
+/* Everything a DSP task needs must be reachable from user mode: the module
+ * code is copied into user data, the input words live in the task's
+ * private page (at its bottom, the user stack being at its top). */
+struct dsp_job {
+    uint32_t *in;           /* SHARE_IN_WORDS words, private page */
+    uint32_t expect[3];     /* a2, a1, a0 computed on the 68030 */
+    uint32_t rounds_ok;
+    uint32_t busy;          /* ACQUIRE answered EBUSY */
+    uint32_t errors;
+    uint32_t kaddr;         /* a kernel data address, for the EFAULT test */
+    int32_t  r[8];          /* results of the negative tests */
+};
+static struct dsp_job dsp_jobs[MAX_TASKS] USER_BSS;
+static uint32_t dsp_mac_user[DSP_MAC_LEN] USER_BSS;
+static uint32_t dsp_long_count USER_BSS;    /* n announced, never fully sent */
+
+USER_TEXT static long dsp_sys(long op, long a, long b, long c)
+{
+    register long d0 __asm__("d0") = op;
+    register long d1 __asm__("d1") = a;
+    register long d2 __asm__("d2") = b;
+    register long d3 __asm__("d3") = c;
+
+    __asm__ volatile("trap #5" : "+d"(d0) : "d"(d1), "d"(d2), "d"(d3) : "memory", "cc");
+    return d0;
+}
+
+USER_TEXT static void uyield(void)
+{
+    __asm__ volatile("trap #0" ::: "memory");
+}
+
+USER_TEXT static long dsp_acquire_wait(struct dsp_job *j)
+{
+    long e;
+
+    while ((e = dsp_sys(DSP_SYS_ACQUIRE, 0, 0, 0)) == DSP_EBUSY) {
+        j->busy++;
+        uyield();
+    }
+    return e;
+}
+
+/* One MAC round on the job's input; returns 1 if the DSP result matches. */
+USER_TEXT static int dsp_mac_round(struct dsp_job *j)
+{
+    uint32_t out[3];
+
+    if (dsp_sys(DSP_SYS_LOAD, DSP_MAC_ADDR, (long)dsp_mac_user, DSP_MAC_LEN) ||
+        dsp_sys(DSP_SYS_CALL, DSP_MAC_MAC_ENTRY, 0, 0) ||
+        dsp_sys(DSP_SYS_SEND, (long)j->in, SHARE_IN_WORDS, 0) ||
+        dsp_sys(DSP_SYS_RECV, (long)out, 3, 0) ||
+        dsp_sys(DSP_SYS_END, 0, 0, 0))
+        return 0;
+    return (out[0] & 0xFFu) == j->expect[0] && out[1] == j->expect[1] &&
+           out[2] == j->expect[2];
+}
+
+/* Contention: hold the DSP across a yield, so the other task finds it busy. */
+USER_TEXT static void task_dsp_share(uint32_t id)
+{
+    struct dsp_job *j = &dsp_jobs[id];
+
+    for (uint32_t r = 0; r < SHARE_ROUNDS; r++) {
+        if (dsp_acquire_wait(j)) {
+            j->errors++;
+            continue;
+        }
+        uyield();
+        if (dsp_mac_round(j))
+            j->rounds_ok++;
+        else
+            j->errors++;
+        if (dsp_sys(DSP_SYS_RELEASE, 0, 0, 0))
+            j->errors++;
+        uyield();
+    }
+}
+
+/* Negative tests, run in order by tasks 0-3 (no preemption). */
+USER_TEXT static void task_dsp_rules(uint32_t id)
+{
+    struct dsp_job *j = &dsp_jobs[id];
+
+    if (id == 0) {
+        /* Not the owner. */
+        j->r[0] = dsp_sys(DSP_SYS_SEND, (long)j->in, 1, 0);
+        j->r[1] = dsp_sys(DSP_SYS_RELEASE, 0, 0, 0);
+    } else if (id == 1) {
+        /* Bad arguments, then exit in the middle of a module protocol. */
+        j->r[0] = dsp_acquire_wait(j);
+        j->r[1] = dsp_sys(DSP_SYS_LOAD, 0x0000, (long)dsp_mac_user, DSP_MAC_LEN);
+        j->r[2] = dsp_sys(DSP_SYS_LOAD, 0x01F0, (long)dsp_mac_user, DSP_MAC_LEN);
+        j->r[3] = dsp_sys(DSP_SYS_SEND, (long)j->kaddr, 1, 0);
+        j->r[4] = dsp_sys(DSP_SYS_SEND, 0xFFFFA204, 1, 0);
+        j->r[5] = dsp_sys(DSP_SYS_RECV, 0x00E00000, 1, 0);
+        j->r[6] = dsp_sys(DSP_SYS_CALL, DSP_MAC_MAC_ENTRY, 0, 0);
+        j->r[7] = dsp_sys(DSP_SYS_SEND, (long)&dsp_long_count, 1, 0);
+        /* returns: task_exit_stub, still owning a DSP that waits for data */
+    } else if (id == 2) {
+        /* Gets the DSP back (reboot), works, then dies on a fault. */
+        j->r[0] = dsp_acquire_wait(j);
+        j->r[1] = dsp_mac_round(j);
+        *(volatile uint32_t *)0x4BAu = 0;      /* user access to a sysvar: killed */
+        j->r[2] = 1;                            /* never reached */
+    } else {
+        /* Reboot again, then a clean RELEASE keeps the DSP booted. */
+        j->r[0] = dsp_acquire_wait(j);
+        j->r[1] = dsp_mac_round(j);
+        j->r[2] = dsp_sys(DSP_SYS_RELEASE, 0, 0, 0);
+        j->r[3] = dsp_acquire_wait(j);
+        j->r[4] = dsp_mac_round(j);
+        j->r[5] = dsp_sys(DSP_SYS_RELEASE, 0, 0, 0);
+    }
+}
+
+/* Fill slot's input in its private page and compute the expected result. */
+static void dsp_job_prepare(int slot, uint32_t seed)
+{
+    struct dsp_job *j = &dsp_jobs[slot];
+    int64_t ref = 0;
+
+    memset(j, 0, sizeof(*j));
+    j->in = (uint32_t *)priv_page(slot);
+    j->kaddr = (uint32_t)&sched_switches;
+    j->in[0] = SHARE_PAIRS;
+    lcg_state = seed;
+    for (uint32_t i = 0; i < SHARE_PAIRS; i++) {
+        int32_t x = rand24(), y = rand24();
+        j->in[1 + 2 * i] = (uint32_t)x & 0x00FFFFFFu;
+        j->in[2 + 2 * i] = (uint32_t)y & 0x00FFFFFFu;
+        ref += (int64_t)x * y;
+    }
+    ref *= 2;
+    j->expect[0] = (uint32_t)((uint64_t)ref >> 48) & 0xFFu;
+    j->expect[1] = (uint32_t)((uint64_t)ref >> 24) & 0x00FFFFFFu;
+    j->expect[2] = (uint32_t)ref & 0x00FFFFFFu;
+}
+
+static int dsp_share_test(void)
+{
+    uint32_t rb0, fr0, sw0;
+    int failed = 0, pass, i;
+
+    memcpy(dsp_mac_user, dsp_mac, sizeof(dsp_mac_user));
+    dsp_long_count = 1000;
+
+    klog("DSP sharing between user tasks (trap #5):");
+
+    /* 1. Two processes, preemptive scheduler on, each holds the DSP across
+     *    a yield: the other one must see EBUSY, and no result may mix. */
+    dsp_job_prepare(0, 0x1111u);
+    dsp_job_prepare(1, 0x2222u);
+    spawn(0, task_dsp_share, 0);
+    spawn(1, task_dsp_share, 1);
+    sched_setup(tasks, 2);
+    sched_budget = 2000;                        /* 10 s safety limit */
+    sched_need_resched = 0;
+    rb0 = dsp_reboots;
+    sw0 = sched_switches;
+    timer_a_start();
+    sched_run();
+    timer_a_stop();
+    for (i = 0; i < 2; i++) {
+        pass = dsp_jobs[i].rounds_ok == SHARE_ROUNDS && dsp_jobs[i].errors == 0 &&
+               dsp_jobs[i].busy > 0 && tasks[i].state == TASK_DEAD &&
+               tasks[i].fault_fmt == 0;
+        klog("  task %d: %u/%u MAC rounds correct, %u EBUSY retries, %u errors  %s",
+             i, dsp_jobs[i].rounds_ok, SHARE_ROUNDS, dsp_jobs[i].busy,
+             dsp_jobs[i].errors, ok(pass));
+        failed += !pass;
+    }
+    pass = dsp_owner == NULL && dsp_reboots == rb0 && !dsp_dirty;
+    klog("  %u switches, DSP free and clean after release, no reboot  %s",
+         sched_switches - sw0, ok(pass));
+    failed += !pass;
+
+    /* 2. Rules and recovery, tasks run one after the other. */
+    for (i = 0; i < 4; i++) {
+        dsp_job_prepare(i, 0x3000u + (uint32_t)i);
+        spawn(i, task_dsp_rules, (uint32_t)i);
+    }
+    sched_setup(tasks, 4);
+    rb0 = dsp_reboots;
+    fr0 = dsp_forced_releases;
+    sched_run();
+
+    {
+        int32_t *r0 = dsp_jobs[0].r, *r1 = dsp_jobs[1].r;
+        int32_t *r2 = dsp_jobs[2].r, *r3 = dsp_jobs[3].r;
+
+        pass = r0[0] == DSP_EPERM && r0[1] == DSP_EPERM;
+        klog("  not owner: send %d, release %d (EPERM)  %s", r0[0], r0[1], ok(pass));
+        failed += !pass;
+
+        pass = r1[0] == 0 && r1[1] == DSP_EINVAL && r1[2] == DSP_EINVAL;
+        klog("  load over the monitor %d, past the module area %d (EINVAL)  %s",
+             r1[1], r1[2], ok(pass));
+        failed += !pass;
+
+        pass = r1[3] == DSP_EFAULT && r1[4] == DSP_EFAULT && r1[5] == DSP_EFAULT &&
+               tasks[1].fault_fmt == 0;
+        klog("  buffers in kernel data %d, host port %d, ROM %d (EFAULT, task alive)  %s",
+             r1[3], r1[4], r1[5], ok(pass));
+        failed += !pass;
+
+        pass = r1[6] == 0 && r1[7] == 0 && r2[0] == 0 && r2[1] == 1 &&
+               tasks[2].fault_fmt != 0 && r2[2] == 0;
+        klog("  owner exits mid-protocol -> next owner gets a working DSP  %s", ok(pass));
+        failed += !pass;
+
+        pass = r3[0] == 0 && r3[1] == 1 && r3[2] == 0 && r3[3] == 0 &&
+               r3[4] == 1 && r3[5] == 0;
+        klog("  owner killed by a fault -> next owner works, release/acquire  %s",
+             ok(pass));
+        failed += !pass;
+
+        pass = dsp_forced_releases - fr0 == 2 && dsp_reboots - rb0 == 2 &&
+               dsp_owner == NULL && !dsp_dirty;
+        klog("  forced releases %u, monitor reboots %u (expected 2 and 2)  %s",
+             dsp_forced_releases - fr0, dsp_reboots - rb0, ok(pass));
+        failed += !pass;
+    }
+    return failed;
+}
+
 /* ---- benchmarks -------------------------------------------------------- */
 static void bench_null_trap(void)
 {
@@ -369,14 +600,16 @@ static void bench_preempt(const char *what, void (*entry)(uint32_t))
 /* ---- entry ------------------------------------------------------------- */
 long kmain(void)
 {
-    static const int trap_vecs[4] = { VEC_TRAP(0), VEC_TRAP(4), VEC_TRAP(6), VEC_TRAP(7) };
-    static void (*const trap_handlers[4])(void) = { sw_save, trap_exit, null_trap, ret_check };
-    void *saved_traps[4], *saved_timer;
+    static const int trap_vecs[5] = { VEC_TRAP(0), VEC_TRAP(4), VEC_TRAP(5),
+                                      VEC_TRAP(6), VEC_TRAP(7) };
+    static void (*const trap_handlers[5])(void) = { sw_save, trap_exit, dsp_trap,
+                                                    null_trap, ret_check };
+    void *saved_traps[5], *saved_timer;
     struct mmu_state tos_mmu;
     uint32_t mch = 0, cpu = 0, fpu = 0, phystop, tos_cacr, tt, wp_page, v;
     uint32_t ut0 = (uint32_t)__utext_start, ut1 = (uint32_t)__utext_end;
     uint32_t ub0 = (uint32_t)__ubss_start, ub1 = (uint32_t)__ubss_end;
-    int timer_vec, i, failed = 0;
+    int timer_vec, i, r, failed = 0;
 
     vbr_base = get_vbr();
     klog_init();
@@ -443,7 +676,7 @@ long kmain(void)
     saved_timer = *vector_slot(timer_vec);
     buserr_prev = *vector_slot(VEC_BUSERR);
     *vector_slot(VEC_BUSERR) = (void *)buserr_isr;
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < 5; i++) {
         saved_traps[i] = *vector_slot(trap_vecs[i]);
         *vector_slot(trap_vecs[i]) = (void *)trap_handlers[i];
     }
@@ -452,8 +685,12 @@ long kmain(void)
     /* -- user isolation -- */
     failed = run_user_tests(tt);
 
-    /* -- DSP -- */
-    failed += dsp_test();
+    /* -- DSP: kernel driver, then shared between user tasks -- */
+    r = dsp_test();
+    failed += r;
+    dsp_dirty = r != 0;         /* the kernel test leaves the monitor running */
+    failed += dsp_share_test();
+    dsp_owner = NULL;
 
     /* -- measurements -- */
     klog("benchmarks (TOS interrupts still active, included in timings):");
@@ -468,7 +705,7 @@ long kmain(void)
     irq_wrap_remove();
     dsp_reset();                /* leave the DSP waiting for a bootstrap */
     *vector_slot(timer_vec) = saved_timer;
-    for (i = 0; i < 4; i++)
+    for (i = 0; i < 5; i++)
         *vector_slot(trap_vecs[i]) = saved_traps[i];
     *vector_slot(VEC_BUSERR) = buserr_prev;
     mmu_restore_state(&tos_mmu);

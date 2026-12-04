@@ -44,7 +44,10 @@ and returns.
 7. DSP56001: resets the DSP, bootstraps the resident monitor, then loads
    and calls a multiply-accumulate module. The DSP result is compared with
    the same computation done on the 68030.
-8. Resets the DSP, restores vectors, MFP, MMU and CACR, then prints the log
+8. DSP sharing: user tasks use the DSP through `trap #5` (see below). Two
+   processes contend for it under the preemptive scheduler, then single
+   tasks check the error cases and the recovery after an owner dies.
+9. Resets the DSP, restores vectors, MFP, MMU and CACR, then prints the log
    under TOS.
 
 ## Address space switch
@@ -107,6 +110,45 @@ DSP.
   0xFFFFA204, which takes two bus cycles. Every wait has a timeout, so a
   missing or hung DSP gives an error instead of a lockup.
 
+### Sharing between user tasks
+
+User tasks reach the DSP through one system call, `trap #5`: `d0` holds
+the operation, `d1`-`d3` the arguments, and `d0` the result (0 or a
+negative error code). All other registers are preserved.
+
+| Operation | Arguments | Effect |
+|---|---|---|
+| `ACQUIRE` | - | Takes ownership. `EBUSY` if another task owns the DSP |
+| `RELEASE` | - | Gives it back |
+| `LOAD` | P address, buffer, n | Loads n words into the module area |
+| `CALL` | P address | Starts a module (module area only) |
+| `SEND` / `RECV` | buffer, n | Moves n words to / from the running module |
+| `END` | - | Waits for the monitor's `DONE` after a module returns |
+
+- **Ownership:** one task owns the DSP at a time, and every operation except
+  `ACQUIRE` needs it (`EPERM` otherwise). The kernel never blocks a task:
+  on `EBUSY` the task yields and retries. There are no wait queues yet.
+- **Monitor protection:** `LOAD` and `CALL` only accept P:$0100-$01FF
+  (`EINVAL` otherwise). A module can still overwrite the monitor while it
+  runs; `RELEASE` detects that (see below).
+- **User buffers:** the kernel copies them with `moves` and function code 1,
+  so the MMU checks them against the caller's own user tree. `TT0` matches
+  supervisor function codes only, so the I/O area is refused too. A fault
+  during the copy is caught by the bus error handler (only for faults inside
+  `copy_from_user`/`copy_to_user`), and the call returns `EFAULT`. The
+  whole buffer is checked before any word moves, so a bad buffer never
+  leaves the module protocol half done. A negative control (supervisor
+  function code in `moves`) lets a task send kernel data and the host port
+  register, and the test fails.
+- **Recovery:** when the owner dies (exit or fault), the exit path only
+  frees the DSP and marks it dirty. `RELEASE` drains the words left for the
+  host and pings the monitor; if it does not answer, the DSP is marked
+  dirty as well. The next `ACQUIRE` on a dirty DSP reboots the monitor
+  (512-word bootstrap) before granting it.
+- Long operations (reboot, large transfers) run in supervisor mode with
+  interrupts enabled; ticks that land there are deferred as for any system
+  call.
+
 DSP code is assembled with a56 (`scripts/build-a56.sh` builds it from a
 pinned commit of XboxDev/a56). `tools/dsp2c.py` turns the a56 output into C
 headers. The build fails on any a56 warning, for example the 56001 pipeline
@@ -132,12 +174,12 @@ data section is in BSS and adds nothing to the file.
 
 | File | Role |
 |---|---|
-| `src/start.S` | PRG entry, kernel stack switch, context switch, Timer A ISR, bus error probes, NatFeats, CACR/VBR/PMMU access |
+| `src/start.S` | PRG entry, kernel stack switch, context switch, Timer A ISR, bus error probes, user copies (`moves`), `trap #5` entry, NatFeats, CACR/VBR/PMMU access |
 | `src/kmain.c` | Orchestration and benchmarks |
 | `src/mmu.c` | 68030 MMU tree build / install / restore |
 | `src/ttram.c` | Fast RAM detection |
 | `src/sched.c` | Task creation, run ring, Timer A setup |
-| `src/dsp.c` | DSP host port driver, reset/bootstrap, monitor client |
+| `src/dsp.c` | DSP host port driver, reset/bootstrap, monitor client, `trap #5` sharing |
 | `dsp/monitor.a56`, `dsp/mac.a56` | DSP56001 resident monitor and MAC module |
 | `tools/dsp2c.py` | a56 output to C header |
 | `src/klib.c` | Log (RAM buffer + NatFeats `NF_STDERR`), formatter, mem functions |
@@ -180,8 +222,11 @@ On real hardware: copy `build/SKEL.PRG` to the Falcon and run it from the deskto
   If the PRG is loaded above 1 MiB, a very small Fast RAM could be missed. The
   kernel logs a warning in that case.
 - Tasks must not call TOS: TOS is not reentrant.
-- The DSP is driven from the kernel only, by polling. It is not yet shared
-  between user tasks (no system call, no ownership or locking), and
-  host-port interrupts and DMA are not used.
+- The DSP is driven by polling, inside system calls: a long transfer keeps
+  the calling task in the kernel, and no other task runs meanwhile. Host
+  port interrupts and DMA are not used.
+- DSP ownership has no wait queue: a task that finds the DSP busy yields
+  and retries. Only internal DSP RAM is used, and each owner reloads its
+  module (nothing tells it the module already in place is its own).
 - The DSP is reset before returning to TOS. TOS's own DSP XBIOS state is
   not saved or restored.
