@@ -31,8 +31,31 @@ and returns.
 6. Runs the scheduler tests:
    - `trap #6`: an empty trap, which measures the raw exception cost;
    - `trap #0`: yield, two user-mode tasks ping-pong 50,000 times each;
-   - MFP Timer A at 200 Hz: preemptive round robin between two user-mode tasks for 2 s.
+   - MFP Timer A at 200 Hz: preemptive round robin between two user-mode
+     tasks for 2 s, first with compute-only tasks, then with tasks that
+     spend most of their time in an empty system call (`trap #7`).
 7. Restores vectors, MFP, MMU and CACR, then prints the log under TOS.
+
+## Deferred preemption
+
+The kernel never switches away from supervisor mode (a TOS interrupt
+handler, a system call). A tick that interrupts supervisor mode sets
+`sched_need_resched` instead. The switch then happens in `ret_check`, the
+common exception exit, on the next return to user mode.
+
+- Our own exception exits (system calls) end in `ret_check`.
+- TOS interrupt handlers end with their own `rte`. Their vectors (VBL and the
+  MFP channels) are wrapped. A stub pushes a fake frame that returns to
+  `ret_check`, then jumps to the original handler.
+- Only handlers that do not modify the interrupted frame can be wrapped. The
+  TOS HBL handler raises the stacked IPL to 3 to silence itself. Wrapped, it
+  would modify the fake frame and fire on every scan line (measured cost:
+  about 15 % CPU). It is not wrapped, and user tasks start at IPL 3, as
+  programs do under TOS.
+
+The scheduler counts each tick as immediate (user mode was interrupted),
+deferred (switch done by `ret_check`) or coalesced (merged into a request
+that was still pending). The benchmark checks that every tick is accounted for.
 
 ## User sections
 
@@ -90,9 +113,9 @@ On real hardware: copy `build/SKEL.PRG` to the Falcon and run it from the deskto
   not from each other. Per-task trees mean reloading CRP on each switch, which
   flushes the ATC.
 - Only ST-RAM (first 16 MiB) can be granted to user mode for now.
-- A tick that lands in supervisor mode is skipped, not deferred (this is the
-  "405 ticks for 400 slices" effect). A `need_resched` flag checked on return
-  to user mode would fix it.
+- Interrupt sources not enabled by TOS (SCC, DSP host port) are not wrapped.
+  When the kernel owns their handlers, those handlers must exit through
+  `ret_check`.
 - Fast RAM presence is probed at `0x01000000 + (address of a scratch variable)`.
   If the PRG is loaded above 1 MiB, a very small Fast RAM could be missed. The
   kernel logs a warning in that case.

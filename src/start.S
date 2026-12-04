@@ -69,6 +69,7 @@ sw_save:
         lea     sched_boot,%a0
 sw_load:                                | a0 = next TCB
         addq.l  #1,sched_switches
+        clr.l   sched_need_resched      | any switch satisfies a pending request
         move.l  %a0,sched_current
         move.l  TCB_KSP(%a0),%sp
         move.l  (%sp)+,%a0
@@ -87,6 +88,51 @@ trap_exit:
         .globl  null_trap
 null_trap:
         rte
+
+| ---------------------------------------------------------------------------
+| Common exception exit (trap #7 = empty system call goes straight here).
+| If the exception returns to user mode and a reschedule is pending
+| (a tick arrived while in supervisor mode), switch now; otherwise rte.
+| ---------------------------------------------------------------------------
+        .globl  ret_check
+ret_check:
+        btst    #5,(%sp)                | returning to supervisor?
+        bne.s   1f
+        tst.l   sched_need_resched
+        beq.s   1f
+        addq.l  #1,sched_deferred
+        bra     sw_save
+1:      rte
+
+| ---------------------------------------------------------------------------
+| Interrupt wrappers for vectors owned by TOS (autovectors, MFP channels).
+| The stub pushes a fake format $0 frame whose PC is ret_check, then jumps
+| to the original handler. When that handler executes its rte, control
+| comes back to ret_check with the real frame on top of the stack.
+| ---------------------------------------------------------------------------
+        .equ    WRAP_COUNT, 22
+
+        .macro  WRAP n
+wrap_\n:
+        move.w  #0,-(%sp)               | format 0, vector offset 0
+        pea     ret_check               | fake return PC
+        move.w  %sr,-(%sp)              | fake SR (supervisor, current IPL)
+        move.l  wrap_orig+4*\n,-(%sp)
+        rts                             | jump to the original handler
+        .endm
+
+        .irp    n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21
+        WRAP    \n
+        .endr
+
+        .section .rodata
+        .balign 4
+        .globl  wrap_table
+wrap_table:
+        .irp    n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21
+        .long   wrap_\n
+        .endr
+        .text
 
 | ---------------------------------------------------------------------------
 | Bus error (vector 2).
@@ -134,20 +180,27 @@ user_text_canary:
 
 | ---------------------------------------------------------------------------
 | MFP Timer A interrupt (200 Hz scheduler tick, IPL 6).
-| Only preempts when the interrupted context was in user mode, so TOS
-| interrupt handlers and kernel code are never switched away from.
+| Every tick counts against the time budget. If user mode was interrupted,
+| switch now. If supervisor mode was interrupted (TOS handler, system call),
+| never switch away from it: set need_resched and let ret_check switch on
+| the way back to user mode.
 | ---------------------------------------------------------------------------
         .globl  timer_a_isr
 timer_a_isr:
         bclr    #5,0xfffffa0f           | MFP ISRA: software end-of-interrupt
         addq.l  #1,sched_ticks
-        btst    #5,(%sp)                | S bit of the interrupted SR
-        bne.s   1f
         subq.l  #1,sched_budget
-        bne     sw_save                 | normal time-slice switch
+        bne.s   1f
         move.l  #1,sched_force_boot     | budget exhausted: back to boot context
+1:      btst    #5,(%sp)                | S bit of the interrupted SR
+        bne.s   2f
+        addq.l  #1,sched_immediate
         bra     sw_save
-1:      rte
+2:      tst.l   sched_need_resched
+        beq.s   3f
+        addq.l  #1,sched_coalesced      | a previous request is still pending
+3:      move.l  #1,sched_need_resched
+        rte
 
 | ---------------------------------------------------------------------------
 | int probe_write32(volatile uint32_t *addr, uint32_t value)
@@ -309,6 +362,9 @@ nf_version_name:
 | ---------------------------------------------------------------------------
         .bss
         .balign 4
+        .globl  wrap_orig
+wrap_orig:
+        .space  4*WRAP_COUNT
 tos_ssp_save:
         .space  4
 ustack:

@@ -45,6 +45,16 @@ USER_TEXT static void task_spin(uint32_t id)
         spin_count[id]++;
 }
 
+/* Spends a large share of its time in supervisor mode (empty syscall),
+ * so many ticks land in supervisor mode and must be deferred. */
+USER_TEXT static void task_syscall(uint32_t id)
+{
+    for (;;) {
+        __asm__ volatile("trap #7" ::: "memory");
+        spin_count[id]++;
+    }
+}
+
 USER_TEXT static void task_yield(uint32_t n)
 {
     while (n--)
@@ -191,30 +201,42 @@ static void bench_yield(void)
     report("yield (trap+save+switch+restore+rte)", t1 - t0, 2u * N_YIELDS);
 }
 
-static void bench_preempt(void)
+static void bench_preempt(const char *what, void (*entry)(uint32_t))
 {
-    uint32_t sw0, tk0;
+    uint32_t sw0, tk0, im0, df0, co0, ticks, sw;
 
     spin_count[0] = spin_count[1] = 0;
-    task_init(&tasks[0], 0, task_spin, 0);
-    task_init(&tasks[1], 1, task_spin, 1);
+    task_init(&tasks[0], 0, entry, 0);
+    task_init(&tasks[1], 1, entry, 1);
     sched_setup(tasks, 2);
     sched_budget = PREEMPT_TICKS;
+    sched_need_resched = 0;
     sw0 = sched_switches;
     tk0 = sched_ticks;
+    im0 = sched_immediate;
+    df0 = sched_deferred;
+    co0 = sched_coalesced;
     timer_a_start();
     sched_run();
     timer_a_stop();
-    klog("  preemptive: %u ticks, %u switches, task0=%u task1=%u iterations",
-         sched_ticks - tk0, sched_switches - sw0, spin_count[0], spin_count[1]);
+    ticks = sched_ticks - tk0;
+    sw = sched_switches - sw0;
+    klog("  preemptive, %s: %u ticks, %u switches "
+         "(immediate %u, deferred %u, coalesced %u)",
+         what, ticks, sw, sched_immediate - im0, sched_deferred - df0,
+         sched_coalesced - co0);
+    klog("    task0=%u task1=%u iterations, every tick accounted -> %s",
+         spin_count[0], spin_count[1],
+         ok(sched_immediate - im0 + sched_deferred - df0 +
+            sched_coalesced - co0 >= PREEMPT_TICKS - 1));
 }
 
 /* ---- entry ------------------------------------------------------------- */
 long kmain(void)
 {
-    static const int trap_vecs[3] = { VEC_TRAP(0), VEC_TRAP(4), VEC_TRAP(6) };
-    static void (*const trap_handlers[3])(void) = { sw_save, trap_exit, null_trap };
-    void *saved_traps[3], *saved_timer;
+    static const int trap_vecs[4] = { VEC_TRAP(0), VEC_TRAP(4), VEC_TRAP(6), VEC_TRAP(7) };
+    static void (*const trap_handlers[4])(void) = { sw_save, trap_exit, null_trap, ret_check };
+    void *saved_traps[4], *saved_timer;
     struct mmu_state tos_mmu;
     uint32_t mch = 0, cpu = 0, fpu = 0, phystop, tos_cacr, tt, wp_page, v;
     uint32_t ut0 = (uint32_t)__utext_start, ut1 = (uint32_t)__utext_end;
@@ -283,10 +305,11 @@ long kmain(void)
     saved_timer = *vector_slot(timer_vec);
     buserr_prev = *vector_slot(VEC_BUSERR);
     *vector_slot(VEC_BUSERR) = (void *)buserr_isr;
-    for (i = 0; i < 3; i++) {
+    for (i = 0; i < 4; i++) {
         saved_traps[i] = *vector_slot(trap_vecs[i]);
         *vector_slot(trap_vecs[i]) = (void *)trap_handlers[i];
     }
+    irq_wrap_install();
 
     /* -- user isolation -- */
     failed = run_user_tests(tt);
@@ -295,12 +318,14 @@ long kmain(void)
     klog("benchmarks (TOS interrupts still active, included in timings):");
     bench_null_trap();
     bench_yield();
-    bench_preempt();
+    bench_preempt("compute tasks", task_spin);
+    bench_preempt("syscall-heavy tasks", task_syscall);
 
     /* -- back to TOS -- */
     timer_a_stop();
+    irq_wrap_remove();
     *vector_slot(timer_vec) = saved_timer;
-    for (i = 0; i < 3; i++)
+    for (i = 0; i < 4; i++)
         *vector_slot(trap_vecs[i]) = saved_traps[i];
     *vector_slot(VEC_BUSERR) = buserr_prev;
     mmu_restore_state(&tos_mmu);

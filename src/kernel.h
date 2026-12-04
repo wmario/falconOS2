@@ -38,6 +38,7 @@
 /* Exception vector numbers */
 #define VEC_BUSERR      2
 #define VEC_TRAP(n)     (32 + (n))
+#define VEC_AUTOVEC(l)  (24 + (l))  /* level 1-7 autovectors */
 
 /* ---- start.S ----------------------------------------------------------- */
 extern uint32_t vbr_base;
@@ -67,6 +68,10 @@ void null_trap(void);
 void timer_a_isr(void);
 void task_exit_stub(void);
 void buserr_isr(void);
+void ret_check(void);
+#define WRAP_COUNT 22
+extern void (*const wrap_table[WRAP_COUNT])(void);
+extern void *wrap_orig[WRAP_COUNT];
 extern void *buserr_prev;
 extern const uint32_t user_text_canary;
 
@@ -139,6 +144,10 @@ extern volatile uint32_t sched_force_boot;
 extern volatile uint32_t sched_budget;
 extern volatile uint32_t sched_ticks;
 extern volatile uint32_t sched_switches;
+extern volatile uint32_t sched_need_resched;
+extern volatile uint32_t sched_immediate;   /* ticks that preempted user mode */
+extern volatile uint32_t sched_deferred;    /* switches done by ret_check */
+extern volatile uint32_t sched_coalesced;   /* ticks merged into a pending request */
 
 void task_init(struct tcb *t, int slot, void (*entry)(uint32_t), uint32_t arg);
 void sched_setup(struct tcb *tasks, int n);
@@ -146,5 +155,7 @@ void sched_run(void);
 struct tcb *sched_exit_pick(void);
 void timer_a_start(void);
 void timer_a_stop(void);
+void irq_wrap_install(void);
+void irq_wrap_remove(void);
 
 #endif /* KERNEL_H */

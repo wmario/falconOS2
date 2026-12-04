@@ -7,6 +7,12 @@
  * The boot context (kmain) is not in the run ring: sched_run() switches
  * from it to the first task, and the scheduler returns to it when the tick
  * budget is exhausted or when every task has exited.
+ *
+ * Deferred preemption: a tick that interrupts supervisor mode (a TOS
+ * interrupt handler or a system call) sets sched_need_resched instead of
+ * switching. The switch happens in ret_check, on the next exception return
+ * to user mode. TOS interrupt vectors are wrapped so that their rte also
+ * goes through ret_check.
  */
 #include "kernel.h"
 
@@ -19,6 +25,14 @@ volatile uint32_t sched_force_boot;
 volatile uint32_t sched_budget;
 volatile uint32_t sched_ticks;
 volatile uint32_t sched_switches;
+volatile uint32_t sched_need_resched;
+volatile uint32_t sched_immediate;
+volatile uint32_t sched_deferred;
+volatile uint32_t sched_coalesced;
+
+/* Vectors wrapped so that their return path goes through ret_check. */
+static int wrap_vec[WRAP_COUNT];
+static int wrap_n;
 
 static uint8_t kstacks[MAX_TASKS][KSTACK_SIZE];
 /* User stacks live in the user-accessible section; kernel stacks do not. */
@@ -39,7 +53,7 @@ void task_init(struct tcb *t, int slot, void (*entry)(uint32_t), uint32_t arg)
     *--kw = 0x0000;                         /* format 0, vector offset 0 */
     *--kw = (uint16_t)((uint32_t)entry & 0xFFFFu);
     *--kw = (uint16_t)((uint32_t)entry >> 16);
-    *--kw = 0x0000;                         /* SR: user mode, IPL 0 */
+    *--kw = 0x0300;                         /* SR: user mode, IPL 3 (HBL masked, as under TOS) */
 
     ksp = (uint32_t *)kw;
     for (i = 0; i < 15; i++)                /* d0-d7, a0-a6 */
@@ -106,5 +120,43 @@ void timer_a_stop(void)
     MFP(MFP_IMRA) &= (uint8_t)~MFP_TIMER_A_BIT;
     MFP(MFP_IPRA) = (uint8_t)~MFP_TIMER_A_BIT;  /* writing 0 clears a bit */
     MFP(MFP_ISRA) = (uint8_t)~MFP_TIMER_A_BIT;
+    irq_restore(sr);
+}
+
+/*
+ * Wrap the VBL (autovector 4) and every MFP channel except Timer A (ours).
+ *
+ * Only handlers that do not modify the interrupted frame can be wrapped:
+ * the wrapper puts a fake frame on top, so such a modification would hit
+ * the fake frame. The TOS HBL handler (autovector 2) raises the stacked
+ * IPL to 3 to silence itself; wrapped, it would fire on every scan line.
+ * It is left alone, and user tasks start at IPL 3 so it stays masked.
+ * Other sources (SCC, DSP) are not enabled by TOS and are not wrapped yet.
+ */
+void irq_wrap_install(void)
+{
+    uint16_t sr = irq_save();
+    int mfp_base = MFP(MFP_VR) & 0xF0;
+    int i;
+
+    wrap_n = 0;
+    wrap_vec[wrap_n++] = VEC_AUTOVEC(4);
+    for (i = 0; i < 16; i++)
+        if (i != MFP_TIMER_A_CH)
+            wrap_vec[wrap_n++] = mfp_base + i;
+    for (i = 0; i < wrap_n; i++) {
+        wrap_orig[i] = *vector_slot(wrap_vec[i]);
+        *vector_slot(wrap_vec[i]) = (void *)wrap_table[i];
+    }
+    irq_restore(sr);
+}
+
+void irq_wrap_remove(void)
+{
+    uint16_t sr = irq_save();
+
+    for (int i = 0; i < wrap_n; i++)
+        *vector_slot(wrap_vec[i]) = wrap_orig[i];
+    wrap_n = 0;
     irq_restore(sr);
 }
