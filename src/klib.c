@@ -5,10 +5,11 @@
  */
 #include "kernel.h"
 
-#define LOG_SIZE 8192
+#define LOG_SIZE 16384
 
 static char log_buf[LOG_SIZE];
 static uint32_t log_len;
+static int log_full;
 static long nf_stderr_id;
 
 void *memset(void *d, int c, size_t n)
@@ -31,6 +32,7 @@ void *memcpy(void *d, const void *s, size_t n)
 void klog_init(void)
 {
     log_len = 0;
+    log_full = 0;
     log_buf[0] = 0;
     nf_stderr_id = nf_detect() ? nf_id("NF_STDERR") : 0;
 }
@@ -131,9 +133,20 @@ void klog(const char *fmt, ...)
     put(&o, '\n');
     line[o.len] = 0;
 
-    for (uint32_t i = 0; i < o.len && log_len + 1 < LOG_SIZE; i++)
-        log_buf[log_len++] = line[i];
-    log_buf[log_len] = 0;
+    /* Whole lines only. When the next line does not fit, a marker line
+     * ends the buffer and later lines go to NatFeats only. */
+    if (!log_full) {
+        static const char full[] = "[log buffer full, the rest is lost]\n";
+        if (log_len + o.len + sizeof(full) <= LOG_SIZE) {
+            memcpy(log_buf + log_len, line, o.len);
+            log_len += o.len;
+        } else {
+            memcpy(log_buf + log_len, full, sizeof(full) - 1);
+            log_len += sizeof(full) - 1;
+            log_full = 1;
+        }
+        log_buf[log_len] = 0;
+    }
 
     if (nf_stderr_id)
         nf_call(nf_stderr_id, line);

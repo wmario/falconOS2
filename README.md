@@ -48,7 +48,9 @@ and returns.
    processes contend for it under the preemptive scheduler, then single
    tasks check the error cases and the recovery after an owner dies.
 9. Resets the DSP, restores vectors, MFP, MMU and CACR, then prints the log
-   under TOS.
+   under TOS and writes it to `SKEL.LOG` (CR/LF) in the current directory,
+   which is the PRG's folder when it is started from the desktop. The file
+   is replaced on each run. If it cannot be written, the console says so.
 
 ## Address space switch
 
@@ -183,7 +185,7 @@ data section is in BSS and adds nothing to the file.
 | `dsp/monitor.a56`, `dsp/mac.a56` | DSP56001 resident monitor and MAC module |
 | `tools/dsp2c.py` | a56 output to C header |
 | `src/klib.c` | Log (RAM buffer + NatFeats `NF_STDERR`), formatter, mem functions |
-| `src/main.c` | User-mode front end (GEMDOS/XBIOS calls) |
+| `src/main.c` | User-mode front end (GEMDOS/XBIOS calls): console log and `SKEL.LOG` |
 | `tools/mkprg.py` | Builds the PRG: links twice at different bases, diffs the images to make the relocation table |
 | `scripts/run-hatari.sh` | Runs the PRG in Hatari (Falcon, 030, MMU, EmuTOS) |
 
@@ -203,7 +205,9 @@ scripts/run-hatari.sh 16              # 16 MiB Fast RAM
 HEADLESS=1 scripts/run-hatari.sh 16   # no window, log on stdout
 ```
 
-On real hardware: copy `build/SKEL.PRG` to the Falcon and run it from the desktop.
+On real hardware: copy `build/SKEL.PRG` to the Falcon and run it from the
+desktop. The log is also saved as `SKEL.LOG` next to the PRG. Under Hatari
+it is written to `build/hd/SKEL.LOG`.
 
 ## Known limitations
 
